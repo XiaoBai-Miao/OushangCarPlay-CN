@@ -27,6 +27,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.media.AudioManager
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.net.Uri
@@ -391,6 +392,12 @@ class CarPlayHostActivity : ComponentActivity() {
     private var externalActivityInProgress = false
     private var sink: AndroidMediaSink? = null
     private var controller: CarPlayController? = null
+
+    /** What the volume keys are currently pointed at, so the poll only acts on a change. */
+    private var guidanceKeysOnNavigation = false
+
+    /** STREAM_MUSIC index last seen while a navigation prompt was audible; -1 = not armed. */
+    private var mirrorMusicVolume = -1
     /**
      * v120 B561: 车辆数据门面（**logcat 主源 + VHAL 兜底**）。
      *
@@ -1843,6 +1850,22 @@ class CarPlayHostActivity : ComponentActivity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val physicalKey = Triple(event.deviceId, event.keyCode, event.scanCode)
         val downOrUp = event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP
+        // Changan guidance volume: while a CarPlay prompt is audible, steer the wheel volume keys
+        // to the navigation stream (the head unit otherwise always moves STREAM_MUSIC).
+        if (sink?.navigationAudioActive(AirPlayPersistence.loadNavPromptHoldMs(this).toLong()) == true &&
+            event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+            (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+        ) {
+            val dir = if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) 1 else -1
+            val navChannel = AirPlayPersistence.loadNavigationAudioChannel(this)
+            val audio = getSystemService(AudioManager::class.java)
+            val volumeStream = if (navChannel in 1..10) navChannel else 14 // framework navigation stream
+            val before = runCatching { audio?.getStreamVolume(volumeStream) }.getOrDefault(-1)
+            audio?.adjustStreamVolume(volumeStream, dir, AudioManager.FLAG_SHOW_UI)
+            val after = runCatching { audio?.getStreamVolume(volumeStream) }.getOrDefault(-1)
+            appendLog("Key: volume ${if (dir > 0) "up" else "down"} guidance=true navChannel=$navChannel before=$before after=$after")
+            return true
+        }
         if (downOrUp && physicalKey in legacySiriPresses) {
             if (event.action == KeyEvent.ACTION_UP) {
                 legacySiriPresses.remove(physicalKey)
@@ -5522,6 +5545,100 @@ class CarPlayHostActivity : ComponentActivity() {
             usbCallSpeech16k = !AirPlayPersistence.loadWirelessEnabled(this),
         )
 
+    private fun mirrorGuidanceVolume(audible: Boolean) {
+        val audio = getSystemService(AudioManager::class.java) ?: return
+        if (!audible) {
+            if (mirrorMusicVolume != -1) {
+                mirrorMusicVolume = -1
+                appendLog("Volume mirror: reset (guidance ended)")
+            }
+            return
+        }
+        val music = runCatching { audio.getStreamVolume(AudioManager.STREAM_MUSIC) }
+            .getOrDefault(-1)
+        if (music < 0) return
+        val previous = mirrorMusicVolume
+        if (previous < 0) {
+            mirrorMusicVolume = music
+            val navChannel = AirPlayPersistence.loadNavigationAudioChannel(this)
+            appendLog("Volume mirror: guidance start music=$music navChannel=$navChannel")
+            return
+        }
+        if (music == previous) return
+        val navChannel = AirPlayPersistence.loadNavigationAudioChannel(this)
+        val direction = if (music > previous) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+        var applied = 0
+        for (step in 0 until kotlin.math.abs(music - previous)) {
+            if (runCatching { audio.adjustStreamVolume(navChannel, direction, 0) }.isSuccess) {
+                applied++
+            }
+        }
+        val navNow = runCatching { audio.getStreamVolume(navChannel) }.getOrDefault(-1)
+        appendLog(
+            "Volume mirror: music $previous->$music navChannel=$navChannel " +
+                "steps=$applied navNow=$navNow",
+        )
+        mirrorMusicVolume = music
+    }
+
+    private fun evaluateGuidanceVolume() {
+        if (isDestroyed || isFinishing) return
+        val audible = sink?.navigationAudioActive(AirPlayPersistence.loadNavPromptHoldMs(this).toLong()) == true
+        mirrorGuidanceVolume(audible)
+        if (audible != guidanceKeysOnNavigation) {
+            guidanceKeysOnNavigation = audible
+            // Focus and duck live only for the spoken PCM, not for the whole navigation
+            // stream. This keeps the required separate navigation/media adjustment while
+            // preventing a stale navigation focus from capturing the wheel keys after a
+            // prompt has already ended.
+                sink?.setNavigationPromptActive(
+                    audible,
+                    AirPlayPersistence.loadNavFocusEnabled(this),
+                )
+            if (audible) {
+                val navChannel = AirPlayPersistence.loadNavigationAudioChannel(this)
+                setVolumeControlStream(navChannel)
+                appendLog("Volume control stream: navigation($navChannel)（播报中） requestNavFocus=${AirPlayPersistence.loadNavFocusEnabled(this)}")
+            } else {
+                setVolumeControlStream(AudioManager.STREAM_MUSIC)
+                appendLog("Volume control stream: media（播报结束，恢复媒体音量键）")
+            }
+        }
+    }
+
+
+    /**
+     * Starts the poll with the session and stops it with the session.
+     *
+     * Not armed from [onNavigationGuidanceChanged] on purpose - that callback is the edge, and the
+     * edge is what gets stuck. It still drives the ducking and the focus inside the sink.
+     */
+    private fun startGuidanceVolumePoll() {
+        mainHandler.removeCallbacks(guidanceVolumePoll)
+        mainHandler.removeCallbacks(guidanceVolumeRecheck)
+        guidanceKeysOnNavigation = false
+        mainHandler.post(guidanceVolumePoll)
+    }
+
+    private fun stopGuidanceVolumePoll() {
+        mainHandler.removeCallbacks(guidanceVolumePoll)
+        mainHandler.removeCallbacks(guidanceVolumeRecheck)
+        if (guidanceKeysOnNavigation) runCatching { sink?.setNavigationPromptActive(false) }
+        guidanceKeysOnNavigation = false
+        mirrorMusicVolume = -1
+        setVolumeControlStream(AudioManager.STREAM_MUSIC)
+    }
+
+    private fun navigationPromptHoldMs(): Int = AirPlayPersistence.loadNavPromptHoldMs(this)
+    private val guidanceVolumeRecheck = Runnable { evaluateGuidanceVolume() }
+    private val guidanceVolumePoll: Runnable = object : Runnable {
+        override fun run() {
+            if (isDestroyed || isFinishing) return
+            evaluateGuidanceVolume()
+            mainHandler.postDelayed(this, GUIDANCE_VOLUME_POLL_MS)
+        }
+    }
+
     private fun createSessionListener(controllerGeneration: Int): AirPlaySessionListener =
         object : AirPlaySessionListener {
             private val diagnosticLog = sessionLog
@@ -5530,6 +5647,29 @@ class CarPlayHostActivity : ComponentActivity() {
             //   这是抢在手机提交 BT 音频路由之前的最后时点。
             override fun onBluetoothHandoffCommand(session: AirPlaySession) {
                 cutBluetoothNow("handoff")
+            }
+
+            override fun onCommand(session: AirPlaySession, type: String, params: Map<String, Any?>) {
+                when (type) {
+                    "duckAudio" -> {
+                        val durationMs = (params["durationMs"] as? Number)?.toLong() ?: 2_000L
+                        val phoneVolumeDb = (params["volume"] as? Number)?.toFloat()
+                        appendLog("CarPlay audio: duckAudio durationMs=$durationMs phoneVolumeDb=$phoneVolumeDb")
+                        sink?.duckMediaFor(durationMs)
+                        // The PCM duck and the wheel-key/volume-follow window share the same
+                        // guidance signal; re-check once the phone's duck window ends.
+                        val windowMs = durationMs.coerceIn(200L, 12_000L)
+                        mainHandler.removeCallbacks(guidanceVolumeRecheck)
+                        mainHandler.post { evaluateGuidanceVolume() }
+                        mainHandler.postDelayed(guidanceVolumeRecheck, windowMs + 150L)
+                        appendLog("Volume control window: navigation for ${windowMs}ms")
+                    }
+                    "unduckAudio" -> {
+                        appendLog("CarPlay audio: unduckAudio")
+                        sink?.unduckMedia()
+                    }
+                    else -> appendLog("CarPlay command: type=$type keys=${params.keys.sorted()}")
+                }
             }
 
             override fun onSessionActive(session: AirPlaySession) {
@@ -5588,6 +5728,8 @@ class CarPlayHostActivity : ComponentActivity() {
                     startupRetryBudget.disconnected()
                     activeAirPlaySession = null
                     CarPlayBackgroundSession.active = false
+                    stopGuidanceVolumePoll()
+                    setVolumeControlStream(AudioManager.STREAM_MUSIC)
                     callPopupSessionReady = false
                     updateCallPopupGuard()
                     if (menuOpen) {
@@ -5822,6 +5964,7 @@ class CarPlayHostActivity : ComponentActivity() {
             controllerGeneration = controllerGeneration,
         )
         sink = renderer
+        startGuidanceVolumePoll()
         currentSurface?.let(::attachSurface)
         clusterSurface?.let { renderer.setSurface(SCREEN_TYPE_ALT, it) }
         val media = createMediaEngine(renderer)
@@ -6392,6 +6535,7 @@ class CarPlayHostActivity : ComponentActivity() {
         updateCallPopupGuard()
         val oldController = controller
         val oldSink = sink
+        stopGuidanceVolumePoll()
         CarPlayMediaKeys.detach(oldController)
         CarPlayBackgroundSession.clear(oldController, keepOwner = true)
         controller = null
@@ -6591,6 +6735,7 @@ class CarPlayHostActivity : ComponentActivity() {
         mainHandler.removeCallbacks(applyDisplaySize)
         val oldController = controller
         val oldSink = sink
+        stopGuidanceVolumePoll()
         CarPlayMediaKeys.detach(oldController)
         CarPlayBackgroundSession.clear(oldController)
         controller = null
@@ -7053,6 +7198,7 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private companion object {
+        const val GUIDANCE_VOLUME_POLL_MS = 250L
         const val CLUSTER_SMALL_WINDOW_ON = 1
         const val CLUSTER_SMALL_WINDOW_AUTO = 2
         /**
