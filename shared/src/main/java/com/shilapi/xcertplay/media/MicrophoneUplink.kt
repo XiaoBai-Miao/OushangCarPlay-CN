@@ -36,6 +36,8 @@ internal class MicrophoneUplink(
     private val echoReference: EchoReference? = null,
     /** Only for input-device diagnostics; recording itself needs no Context. */
     private val context: Context? = null,
+    /** True = capture through generic AudioSource.MIC, avoiding the car call audio path. */
+    private val genericPath: Boolean = false,
 ) : Closeable {
     private val running = AtomicBoolean(false)
     private val stats = MicrophoneCaptureStats(config, report = { message ->
@@ -83,7 +85,7 @@ internal class MicrophoneUplink(
             return false
         }
 
-        val source = when (config.audioType) {
+        val source = if (genericPath) MediaRecorder.AudioSource.MIC else when (config.audioType) {
             "telephony" -> MediaRecorder.AudioSource.VOICE_COMMUNICATION
             // Voice-recognition uplinks must NOT use VOICE_RECOGNITION on this head unit.
             //

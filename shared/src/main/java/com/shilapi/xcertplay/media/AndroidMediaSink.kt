@@ -384,6 +384,8 @@ class AndroidMediaSink(
     private val wiredTransport: Boolean = true,
     /** Run DiPlay's own WebRTC AECM on call captures, default off for BYD. */
     private val callEchoCancellation: () -> Boolean = { false },
+    /** True = capture microphone via generic AudioSource.MIC and skip car call audio mode. */
+    private val microphoneGenericPath: Boolean = false,
     // ---- Oushang video pipeline parameters (unchanged) ----
     private val videoPacingDelayMillis: Int = 0,
     private val mainVideoFrameRate: Int = 0,
@@ -1025,19 +1027,23 @@ private const val MAIN_STREAM_TYPE = 110
             // onto the iPhone's own volume, which is why the driver saw "手机音量被调到 50%".
             snapshotMusicVolume("microphone started")
             if (config.audioType == "telephony") {
-                enterCommunicationMode(id)
-                // Two cancellers must never run at once. When DiPlay cancels in software the head
-                // unit stays in MODE_IN_COMMUNICATION (what the AudioTrack/AudioRecord pair already
-                // asked for); switching the car into its own phone mode stays available as the
-                // alternative for a build where the software canceller is switched off.
                 val softwareAec = callEchoCancellation()
-                CarCallAudioMode.enter(
-                    appContext,
-                    audioManager,
-                    onAudioDiagnostic,
-                    useCarCallMode = !softwareAec,
-                    wired = wiredTransport,
-                )
+                if (!microphoneGenericPath) {
+                    enterCommunicationMode(id)
+                    // Two cancellers must never run at once. When DiPlay cancels in software the head
+                    // unit stays in MODE_IN_COMMUNICATION (what the AudioTrack/AudioRecord pair already
+                    // asked for); switching the car into its own phone mode stays available as the
+                    // alternative for a build where the software canceller is switched off.
+                    CarCallAudioMode.enter(
+                        appContext,
+                        audioManager,
+                        onAudioDiagnostic,
+                        useCarCallMode = !softwareAec,
+                        wired = wiredTransport,
+                    )
+                } else {
+                    onAudioDiagnostic("Microphone: generic path, skipping car call audio mode")
+                }
                 // Normally the downlink SETUP created it. A call whose microphone opens before its
                 // first downlink packet still gets a ring, so the canceller is never skipped for
                 // the whole call; the frames before the first PCM simply pass through.
@@ -1052,6 +1058,7 @@ private const val MAIN_STREAM_TYPE = 110
                     channelMode = if (config.audioType == "telephony") callMicChannel() else CallMicChannel.AUTO,
                     echoReference = callEchoReferences[id],
                     context = appContext,
+                    genericPath = microphoneGenericPath,
                 )
             }
             if (!uplink.start()) {

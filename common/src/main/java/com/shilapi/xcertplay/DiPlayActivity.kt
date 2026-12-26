@@ -2582,6 +2582,18 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                 AirPlayPersistence.loadCallEchoCancellation(this)) {
                 AirPlayPersistence.saveCallEchoCancellation(this, it)
             }
+            toggle(card, getString(R.string.use_phone_microphone),
+                getString(R.string.use_phone_microphone_description),
+                AirPlayPersistence.loadUsePhoneMicrophone(this)) {
+                AirPlayPersistence.saveUsePhoneMicrophone(this, it)
+                markReconnectNeeded()
+            }
+            toggle(card, getString(R.string.microphone_generic_path),
+                getString(R.string.microphone_generic_path_description),
+                AirPlayPersistence.loadMicrophoneGenericPath(this)) {
+                AirPlayPersistence.saveMicrophoneGenericPath(this, it)
+                markReconnectNeeded()
+            }
             val micChannels = listOf(
                 com.shilapi.xcertplay.media.CallMicChannel.AUTO,
                 com.shilapi.xcertplay.media.CallMicChannel.LEFT,

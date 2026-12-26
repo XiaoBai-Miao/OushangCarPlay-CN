@@ -818,7 +818,7 @@
 
     <string name="nav_duck_percent_title">导航播报时音乐音量</string>
     <string name="nav_duck_percent_value">%1$d%%</string>
-    <string name="nav_duck_percent_hint">播报期间音乐按该比例调整，播报结束自动恢复；通话音频不受影响。滑块为听感线性：100% 为原始音量（不压低），每往下降一格约 1.5 dB，10% 约 -24 dB（几乎静音）。上限就是 100%，不会再放大音乐。改动在下一次播报即生效。</string>
+    <string name="nav_duck_percent_hint" formatted="false">播报期间音乐按该比例调整，播报结束自动恢复；通话音频不受影响。滑块为听感线性：100% 为原始音量（不压低），每往下降一格约 1.5 dB，10% 约 -24 dB（几乎静音）。上限就是 100%，不会再放大音乐。改动在下一次播报即生效。</string>
     <string name="nav_focus_title">导航播报时申请导航音频焦点</string>
     <string name="nav_focus_hint">默认开启：方向盘音量键在播报期间会指向导航音量。部分车机会因此自行压低音乐，若关闭后可消除这种额外压低，可保持关闭。</string>
     <string name="nav_prompt_hold_title">播报结束后的导航键／随速媒体保持时间</string>
@@ -834,4 +834,8 @@
     <string name="call_attenuation_description">在不改变车机通话音量的情况下降低对方人声（0 dB 为不衰减），除非通话声音过大或刺耳，否则保持 0 dB。</string>
     <string name="navigation_buffer">导航缓冲</string>
     <string name="navigation_buffer_hint">导航/语音提示的 AudioTrack 容量。越大越能扛住 Wi-Fi 丢包，但提示音延迟更高；下次提示音生效。</string>
+    <string name="use_phone_microphone">麦克风使用手机</string>
+    <string name="use_phone_microphone_description">不向 CarPlay 提供车机麦克风，通话、Siri 和语音消息改用 iPhone 自身麦克风拾音，车机仍负责放音。需重连 CarPlay 生效。</string>
+    <string name="microphone_generic_path">麦克风走通用路径</string>
+    <string name="microphone_generic_path_description">使用通用音频源采集麦克风，不进入车机通话路径（不触发 MODE_IN_CALL 与车机麦克风阵列切换）。若对方听到回声，可配合软件回声消除使用。需重连 CarPlay 生效。</string>
 </resources>

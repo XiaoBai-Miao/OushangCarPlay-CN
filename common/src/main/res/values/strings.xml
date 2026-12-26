@@ -859,7 +859,7 @@
 
     <string name="nav_duck_percent_title">Music level during navigation prompts</string>
     <string name="nav_duck_percent_value">%1$d%%</string>
-    <string name="nav_duck_percent_hint">Music is scaled to this level while a prompt plays and restored afterwards. The curve is dB-linear: 100% is the original level, each step down is about 1.5 dB, and 10% is about -24 dB (almost silent). The ceiling is 100% (no ducking); music is never boosted above its original level.</string>
+    <string name="nav_duck_percent_hint" formatted="false">Music is scaled to this level while a prompt plays and restored afterwards. The curve is dB-linear: 100% is the original level, each step down is about 1.5 dB, and 10% is about -24 dB (almost silent). The ceiling is 100% (no ducking); music is never boosted above its original level.</string>
     <string name="nav_focus_title">Request navigation audio focus during prompts</string>
     <string name="nav_focus_hint">On by default: wheel volume keys target navigation during a prompt. Some head units duck music themselves while that focus is held; turn it off to test or avoid that extra duck.</string>
     <string name="nav_prompt_hold_title">Keep navigation keys / hold speed-volume media after prompts</string>
@@ -875,4 +875,8 @@
     <string name="call_attenuation_description">Lowers the other side\'s voice without changing the vehicle call volume (0 dB is off). Keep 0 dB unless call audio is too loud or harsh.</string>
     <string name="navigation_buffer">Navigation buffer</string>
     <string name="navigation_buffer_hint">AudioTrack capacity for navigation and voice prompts. A larger value absorbs Wi-Fi packet gaps but adds prompt latency; applies to the next prompt.</string>
+    <string name="use_phone_microphone">Use iPhone microphone</string>
+    <string name="use_phone_microphone_description">Do not offer a car microphone to CarPlay. Calls, Siri and voice messages use the iPhone microphone; car speakers still play audio. Requires reconnecting CarPlay.</string>
+    <string name="microphone_generic_path">Microphone: generic path</string>
+    <string name="microphone_generic_path_description">Capture the microphone through the generic audio source instead of the car call path, avoiding MODE_IN_CALL and car microphone-array switching. Use with software echo cancellation if the far end hears echo. Requires reconnecting CarPlay.</string>
 </resources>

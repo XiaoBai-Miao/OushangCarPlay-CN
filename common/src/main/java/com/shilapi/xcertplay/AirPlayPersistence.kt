@@ -82,6 +82,8 @@ object AirPlayPersistence {
     private const val KEY_SPEECH_WITHOUT_8_16_KHZ = "speech_without_8_16_khz"
     private const val KEY_CAR_BLUETOOTH_AUDIO = "car_bluetooth_audio"
     private const val KEY_CALL_ECHO_CANCELLATION = "call_echo_cancellation"
+    private const val KEY_USE_PHONE_MICROPHONE = "use_phone_microphone"
+    private const val KEY_MICROPHONE_GENERIC_PATH = "microphone_generic_path"
     private const val KEY_CALL_VOICE_FILTER = "call_voice_filter"
     private const val KEY_SMOOTH_VIDEO = "smooth_video"
     private const val KEY_MTK_DECODER_TUNING = "mtk_decoder_tuning"
@@ -2055,5 +2057,27 @@ object AirPlayPersistence {
     fun saveNavigationBufferMillis(context: Context, millis: Int) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putInt(KEY_NAVIGATION_BUFFER_MS, com.shilapi.xcertplay.media.MediaAudioBuffer.sanitizePrompt(millis)).apply()
+    }
+
+    /** True = do not advertise a car microphone to iPhone; calls/Siri use the iPhone's own mic. */
+    fun loadUsePhoneMicrophone(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_USE_PHONE_MICROPHONE, false)
+
+    fun saveUsePhoneMicrophone(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_USE_PHONE_MICROPHONE, enabled)
+            .apply()
+    }
+
+    /** True = capture microphone via generic AudioSource.MIC instead of the car call path. */
+    fun loadMicrophoneGenericPath(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_MICROPHONE_GENERIC_PATH, false)
+
+    fun saveMicrophoneGenericPath(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_MICROPHONE_GENERIC_PATH, enabled)
+            .apply()
     }
 }

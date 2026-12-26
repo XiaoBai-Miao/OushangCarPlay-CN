@@ -5295,7 +5295,7 @@ class CarPlayHostActivity : ComponentActivity() {
             cluster = clusterDisplayConfig(),
             rightHandDrive = rightHandDrive,
             hevc = hevcEnabled,
-            microphone = microphoneAvailable,
+            microphone = microphoneAvailable && !AirPlayPersistence.loadUsePhoneMicrophone(this),
             preferOpusCallInput = !AirPlayPersistence.loadWirelessEnabled(this) && microphoneAvailable,
             manufacturer = normalizedManufacturer(),
             model = normalizedModel(),
@@ -5534,6 +5534,7 @@ class CarPlayHostActivity : ComponentActivity() {
             mainVideoFrameRate = fps,
             vendorLowLatencyDecoder = AirPlayPersistence.loadLowLatencyDecoder(this),
             mtkDecoderTuningEnabled = AirPlayPersistence.loadMtkDecoderTuning(this),
+            microphoneGenericPath = AirPlayPersistence.loadMicrophoneGenericPath(this),
         )
     }
 
