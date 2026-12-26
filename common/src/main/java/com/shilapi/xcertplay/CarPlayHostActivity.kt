@@ -5273,15 +5273,14 @@ class CarPlayHostActivity : ComponentActivity() {
             rightHandDrive = rightHandDrive,
             hevc = hevcEnabled,
             microphone = microphoneAvailable,
-            microphoneOpus = com.shilapi.xcertplay.media.OpusEncoderSupport.isAvailable(),
+            preferOpusCallInput = !AirPlayPersistence.loadWirelessEnabled(this) && microphoneAvailable,
             manufacturer = normalizedManufacturer(),
             model = normalizedModel(),
             oemLabel = oemLabel,
             icons = listOf(loadAirPlayIcon()),
             videoInCar = false,
             mainBufferedAudio = AirPlayPersistence.loadMainBufferedAudio(this),
-            speechWithout8And16Khz = AirPlayPersistence.loadSpeechWithout8And16Khz(this),
-            disableAudioOutput = carBluetoothAudio,
+            audioOutputLatencyMs = AirPlayPersistence.loadMediaBufferMillis(this),
             // ★ v100 B561: 与上面的「车机蓝牙音频」互补 ——
             // 该开关开(音频走车机蓝牙)→ 不发 disableBluetooth,让 iPhone 照常建 BT 媒体会话;
             // 该开关关(音频走 CarPlay)→ 发键请 iPhone 关闭蓝牙会话控制,
@@ -5484,19 +5483,21 @@ class CarPlayHostActivity : ComponentActivity() {
             preferSoftwareHevcDecoder = hevcSoftwareDecoderEnabled,
             advancedAudioChannelMapping = advancedAudioChannelMapping,
             audioFocusEnabled = AirPlayPersistence.loadAudioFocusEnabled(this),
-            audioFocusAutoYield = AirPlayPersistence.loadAudioFocusAutoYield(this),
             mediaChannel = AirPlayPersistence.loadMediaAudioChannel(this),
             navigationChannel = AirPlayPersistence.loadNavigationAudioChannel(this),
-            navigationAttenuationDb = AirPlayPersistence.loadNavigationAudioAttenuationDb(this),
-            // ★ v124 B561: 导航播报时压低媒体声音（默认关）。
-            navigationDuckingEnabled = com.shilapi.xcertplay.media.NavigationDuckingSetting
-                .isEnabled(this),
             context = this,
             navigationStreamType = navigationStreamType,
             onScreenStreamActiveChanged = { type, active ->
                 onScreenStreamStateChanged(controllerGeneration, type, active)
             },
             mediaBufferMillis = AirPlayPersistence.loadMediaBufferMillis(this),
+            navigationBufferMillis = AirPlayPersistence.loadNavigationBufferMillis(this),
+            navDuckPercent = { AirPlayPersistence.loadNavDuckPercent(this) },
+            callEchoCancellation = { AirPlayPersistence.loadCallEchoCancellation(this) },
+            callMicChannel = { AirPlayPersistence.loadCallMicChannel(this) },
+            callBufferMillis = com.shilapi.xcertplay.media.MediaAudioBuffer.callMillis(
+                AirPlayPersistence.loadWirelessEnabled(this)
+            ),
             onAudioDiagnostic = { message ->
                 if (message.startsWith("Microphone: ")) {
                     AsyncDiagnosticLog.append(diagnosticLog, message)
@@ -5505,8 +5506,6 @@ class CarPlayHostActivity : ComponentActivity() {
                 }
             },
             onMediaAudioChanged = CarPlayMediaKeys::onMediaAudioChanged,
-            callEchoCancellation = AirPlayPersistence.loadCallEchoCancellation(this),
-            callVoiceFilter = AirPlayPersistence.loadCallVoiceFilter(this),
             // Only a SurfaceView honours release timestamps; smooth video always selects one.
             videoPacingDelayMillis = if (smoothVideo) smoothVideoDelayMillis(fps) else 0,
             mainVideoFrameRate = fps,
@@ -5520,6 +5519,7 @@ class CarPlayHostActivity : ComponentActivity() {
             sink = sink,
             microphoneEnabled = microphoneAvailable,
             audioCaptureDirectory = audioCaptureDirectory(),
+            usbCallSpeech16k = !AirPlayPersistence.loadWirelessEnabled(this),
         )
 
     private fun createSessionListener(controllerGeneration: Int): AirPlaySessionListener =

@@ -1,6 +1,8 @@
 package com.shilapi.xcertplay.media
 
 import android.media.AudioFormat as AndroidAudioFormat
+import android.content.Context
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
@@ -17,31 +19,23 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
-import com.shilapi.xcertplay.telecom.PhoneAudioRoute
 
 /**
  * Captures one PCM microphone stream and sends it back to the phone as sealed CarPlay RTP.
  *
- * The recorder runs only while the matching audio stream is active, so callers start this after
- * the first downlink audio packet and close it on stream teardown.
+ * The recorder runs only while the matching audio stream is active and is closed on stream
+ * teardown. Input-only streams (speech recognition / voice messages) have no downlink RTP, so
+ * callers start this at SETUP; telephony may still start after its first downlink packet.
  */
 internal class MicrophoneUplink(
     private val config: MicrophoneConfig,
     private val onDiagnostic: (String) -> Unit = {},
-    private val speakerphoneCall: Boolean = false,
-    /** The call's far-end audio; when set, telephony capture runs DiPlay's own echo canceller. */
+    /** CallMicChannel value read when the call starts. */
+    private val channelMode: Int = CallMicChannel.AUTO,
+    /** The call's far-end audio, when DiPlay's own echo canceller is enabled. */
     private val echoReference: EchoReference? = null,
-    private val echoCancellerFactory: (Int, Int, Int) -> CallEchoCanceller? = { frame, rate, tail ->
-        SpeexEchoCanceller.create(frame, rate, tail)
-    },
-    private val opusEncoderFactory: (Int) -> MicrophoneOpusEncoder? = { bitrate ->
-        MicrophoneOpusEncoders.create(
-            bitrate = bitrate,
-            software = { value ->
-                SoftwareOpusEncoder(value, onError = { message, error -> Log.w(TAG, message, error) })
-            },
-        )
-    },
+    /** Only for input-device diagnostics; recording itself needs no Context. */
+    private val context: Context? = null,
 ) : Closeable {
     private val running = AtomicBoolean(false)
     private val stats = MicrophoneCaptureStats(config, report = { message ->
@@ -50,20 +44,34 @@ internal class MicrophoneUplink(
     })
     @Volatile private var recorder: AudioRecord? = null
     @Volatile private var socket: DatagramSocket? = null
-    @Volatile private var opusEncoder: MicrophoneOpusEncoder? = null
+    @Volatile private var opusEncoder: OpusEncoder? = null
     @Volatile private var effects: List<AudioEffect> = emptyList()
     @Volatile private var echoCanceller: CallEchoCanceller? = null
+    private var echoFrame: ShortArray? = null
+    /** Measures the real echo delay and reports AEC quality; only for the software canceller. */
+    private var echoTuner: CallEchoTuner? = null
+    @Volatile private var captureChannels = config.channels
+    @Volatile private var selectedMicChannel = CallMicChannel.AUTO
     private var thread: Thread? = null
 
     fun start(): Boolean {
         if (!running.compareAndSet(false, true)) return true
 
-        val channelMask = if (config.channels >= 2) {
+        val requestedChannel = if (config.audioType == "telephony") {
+            CallMicChannel.sanitize(channelMode)
+        } else {
+            CallMicChannel.AUTO
+        }
+        // A call is negotiated as mono. Selecting one array channel therefore captures
+        // stereo from the HAL and folds the chosen channel down to the mono frame the
+        // iPhone expects; AUTO keeps the previous mono capture untouched.
+        var captureChannels = if (requestedChannel != CallMicChannel.AUTO && config.channels == 1) 2 else config.channels
+        var channelMask = if (captureChannels >= 2) {
             AndroidAudioFormat.CHANNEL_IN_STEREO
         } else {
             AndroidAudioFormat.CHANNEL_IN_MONO
         }
-        val minBuffer = AudioRecord.getMinBufferSize(
+        var minBuffer = AudioRecord.getMinBufferSize(
             config.sampleRate,
             channelMask,
             AndroidAudioFormat.ENCODING_PCM_16BIT,
@@ -75,21 +83,27 @@ internal class MicrophoneUplink(
             return false
         }
 
-        val source = when {
-            config.audioType == "telephony" && speakerphoneCall -> MediaRecorder.AudioSource.MIC
-            config.audioType == "telephony" -> MediaRecorder.AudioSource.VOICE_COMMUNICATION
-            // The Geely/Lynk head unit only opens the microphone for the voice-communication
-            // source; its voice-recognition source records silence, so Siri never hears.
-            config.audioType == "speechrecognition" ->
-                if (com.shilapi.xcertplay.network.GeelyHeadUnit.detected) {
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION
-                } else {
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION
-                }
+        val source = when (config.audioType) {
+            "telephony" -> MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            // Voice-recognition uplinks must NOT use VOICE_RECOGNITION on this head unit.
+            //
+            // Measured 2026-10-21 18:55 on the car (release build): VOICE_RECOGNITION delivered
+            // 367 KB/s against a 96 KB/s baseline, i.e. ~3.8x the negotiated rate. The wall-clock
+            // pacing below then decimates 3.8:1 with no low-pass filter, which does not produce
+            // "a few dropped frames" but a pitch-shifted, aliased clip - the "WeChat voice is all
+            // noise" report. Pacing fixes the packet rate, not the waveform.
+            //
+            // VOICE_COMMUNICATION delivered the correct 95 KB/s in the 2026-10-20 21:56 log, so
+            // pacing becomes a safety net instead of the primary mechanism. The known drawback is
+            // that it moves the head unit onto its call audio path; the volume guard in
+            // AndroidMediaSink (music-level snapshot and restore around a call) covers that, and
+            // the guidance-volume key routing is decided by navigationAudioActive(), which this
+            // source choice does not touch.
+            "speechrecognition" -> MediaRecorder.AudioSource.VOICE_COMMUNICATION
             else -> MediaRecorder.AudioSource.MIC
         }
         val nextEncoder = if (config.codec == AudioCodecKind.OPUS) {
-            opusEncoderFactory(config.bitrate ?: 48_000)
+            OpusEncoder(config.bitrate ?: 48_000, config.sampleRate).takeIf { it.available }
         } else {
             null
         }
@@ -99,22 +113,43 @@ internal class MicrophoneUplink(
             running.set(false)
             return false
         }
-        if (nextEncoder != null) {
-            val message = "Microphone: encoder type=${config.audioType} codec=OPUS " +
-                "implementation=${nextEncoder.implementation}"
-            Log.i(TAG, message)
-            runCatching { onDiagnostic(message) }
-        }
-        val bufferSize = maxOf(minBuffer * 2, config.frameBytes * 4)
-        // Some head units throw on VOICE_RECOGNITION at build(); VOICE_COMMUNICATION works there.
-        val nextRecorder = createRecorder(source, channelMask, bufferSize)
-            ?: if (source == MediaRecorder.AudioSource.VOICE_RECOGNITION) {
-                stats.useVoiceCommunicationSource()
-                createRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION, channelMask, bufferSize)
-            } else {
+        fun buildRecorder(mask: Int, channels: Int): AudioRecord? {
+            val bytes = config.frameBytes * channels / config.channels.coerceAtLeast(1)
+            val size = maxOf(minBuffer * 2, bytes * 4)
+            return runCatching {
+                AudioRecord.Builder()
+                    .setAudioSource(source)
+                    .setAudioFormat(
+                        AndroidAudioFormat.Builder()
+                            .setEncoding(AndroidAudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(config.sampleRate)
+                            .setChannelMask(mask)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(size)
+                    .build()
+                    .takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+            }.getOrElse { error ->
+                Log.w(TAG, "microphone recorder creation failed mask=$mask channels=$channels", error)
                 null
             }
+        }
+        var nextRecorder = buildRecorder(channelMask, captureChannels)
+        if (nextRecorder == null && captureChannels == 2 && config.channels == 1) {
+            // Some vendor HALs expose only mono while negotiating a call. Fall back to the
+            // normal mono path rather than failing the call; AUTO is what actually runs.
+            Log.i(TAG, "microphone stereo capture unavailable; falling back to mono")
+            captureChannels = 1
+            channelMask = AndroidAudioFormat.CHANNEL_IN_MONO
+            minBuffer = AudioRecord.getMinBufferSize(
+                config.sampleRate,
+                channelMask,
+                AndroidAudioFormat.ENCODING_PCM_16BIT,
+            )
+            nextRecorder = buildRecorder(channelMask, 1)
+        }
         if (nextRecorder == null) {
+            stats.failure(MicrophoneFailureStage.RECORDER_CREATION)
             nextEncoder?.close()
             running.set(false)
             return false
@@ -137,16 +172,24 @@ internal class MicrophoneUplink(
         recorder = nextRecorder
         socket = nextSocket
         opusEncoder = nextEncoder
+        this.captureChannels = captureChannels
+        this.selectedMicChannel = if (captureChannels == 2) requestedChannel else CallMicChannel.AUTO
         return try {
+            logInputDiagnostics(nextRecorder)
             if (config.audioType == "telephony") {
-                echoCanceller = createEchoCanceller()
-                if (!speakerphoneCall) effects = voiceEffects(nextRecorder.audioSessionId)
-                if (echoReference != null) {
-                    Log.i(TAG, "microphone echo canceller enabled=${echoCanceller != null} tail=${ECHO_TAIL_MILLIS}ms")
-                }
+                createEchoCanceller()
+                effects = voiceEffects(nextRecorder.audioSessionId)
             }
             nextRecorder.startRecording()
             stats.started(routeType(nextRecorder))
+            // The rate the device actually runs at, next to the one we negotiated. When these
+            // differ the uplink is unusable no matter how well the pacing hides it, and this line
+            // is the quickest way to see that from a field report.
+            val channelLine = "Microphone: source=$source requestedRate=${config.sampleRate} " +
+                "actualRate=${nextRecorder.sampleRate} outputChannels=${config.channels} " +
+                "captureChannels=$captureChannels channelMode=${this.selectedMicChannel}"
+            Log.i(TAG, channelLine)
+            onDiagnostic(channelLine)
             thread = Thread({ capture(nextRecorder, nextSocket) }, "carplay-mic").apply {
                 isDaemon = true
                 start()
@@ -160,60 +203,85 @@ internal class MicrophoneUplink(
         }
     }
 
-    private fun createRecorder(source: Int, channelMask: Int, bufferSize: Int): AudioRecord? {
-        val recorder = try {
-            AudioRecord.Builder()
-                .setAudioSource(source)
-                .setAudioFormat(
-                    AndroidAudioFormat.Builder()
-                        .setEncoding(AndroidAudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(config.sampleRate)
-                        .setChannelMask(channelMask)
-                        .build(),
-                )
-                .setBufferSizeInBytes(bufferSize)
-                .build()
-        } catch (error: Exception) {
-            Log.e(TAG, "microphone recorder creation failed source=$source", error)
-            stats.failure(MicrophoneFailureStage.RECORDER_CREATION, error)
-            return null
+    /** Creates DiPlay's own canceller when the setting is on and the reference is there. */
+    private fun createEchoCanceller() {
+        if (echoReference == null) {
+            onDiagnostic("Microphone: echo canceller off (no reference); platform AEC/NS only")
+            return
         }
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            Log.w(TAG, "microphone recorder failed to initialize source=$source")
-            stats.failure(MicrophoneFailureStage.RECORDER_INITIALIZATION, code = recorder.state)
-            recorder.release()
-            return null
+        if (config.channels != 1) {
+            onDiagnostic("Microphone: echo canceller skipped (channels=${config.channels})")
+            return
         }
-        return recorder
+        val frameSamples = config.frameBytes / 2
+        // WebRTC AECM first: this is the canceller the working reference app on this head unit
+        // runs. Speex stays as the fallback for a build without the native library.
+        val aecm = WebRtcAecm.create(frameSamples, config.sampleRate)
+        if (aecm != null) {
+            echoCanceller = aecm
+            echoFrame = ShortArray(aecm.frameSamples)
+            if (context != null) {
+                echoTuner = CallEchoTuner(context, config.sampleRate, aecm.frameSamples, aecm, onDiagnostic)
+            }
+            onDiagnostic(
+                "Microphone: echo canceller=webrtc-aecm frame=${aecm.frameSamples} " +
+                    "rate=${config.sampleRate} delay=${aecm.delayMs}ms",
+            )
+            return
+        }
+        val speex = SpeexEchoCanceller.create(
+            frameSamples = frameSamples,
+            sampleRate = config.sampleRate,
+            tailMillis = ECHO_TAIL_MILLIS,
+        )
+        if (speex == null) {
+            onDiagnostic("Microphone: echo canceller unavailable; platform AEC/NS only")
+            return
+        }
+        echoCanceller = speex
+        echoFrame = ShortArray(speex.frameSamples)
+        onDiagnostic(
+            "Microphone: echo canceller=speex frame=${speex.frameSamples} " +
+                "tail=${ECHO_TAIL_MILLIS}ms rate=${config.sampleRate}",
+        )
     }
 
-    private fun createEchoCanceller(): CallEchoCanceller? {
-        val reference = echoReference ?: return null
-        if (config.channels != 1 || config.sampleRate != reference.sampleRate) {
-            Log.i(TAG, "microphone echo canceller skipped rate=${config.sampleRate} channels=${config.channels}")
-            return null
-        }
-        return echoCancellerFactory(config.frameBytes / 2, config.sampleRate, ECHO_TAIL_MILLIS)
-    }
-
+    /**
+     * Platform AEC/NS, or their controllers while the software canceller runs.
+     *
+     * VOICE_COMMUNICATION can enable AEC by itself. Running a second canceller on top of a working
+     * platform one stacks two cancellers and made the far end hear the echo more prominently (field
+     * report 2026-11-26), so the platform controller is created explicitly disabled while the
+     * software one runs. If it cannot be disabled the software canceller is dropped instead; if it
+     * cannot be created at all, no platform canceller can be running in this session and the
+     * software one stands alone.
+     */
     private fun voiceEffects(sessionId: Int): List<AudioEffect> {
-        if (PhoneAudioRoute.carPlayCallsUseCarAudio()) {
-            // In the car's phone audio state its own processing handles echo and noise, and was only measured
-            // with the platform effects off.
-            Log.i(TAG, "microphone effects left to the car's phone audio state")
-            return emptyList()
-        }
         var aec: AudioEffect? = null
         if (echoCanceller != null) {
-            // VOICE_COMMUNICATION can enable AEC by default. Keep its controller alive and
-            // explicitly disable it while Speex runs, rather than stacking two cancellers.
-            val platformAvailable = runCatching { AcousticEchoCanceler.isAvailable() }.getOrDefault(true)
-            if (platformAvailable) {
-                aec = configuredEffect("AEC", false) { AcousticEchoCanceler.create(sessionId) }
-                if (aec == null) {
+            val controller = runCatching {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    AcousticEchoCanceler.create(sessionId)
+                } else {
+                    null
+                }
+            }.getOrNull()
+            if (controller == null) {
+                onDiagnostic("Microphone: platform AEC unavailable; software AEC handles echo")
+            } else {
+                val status = runCatching { controller.setEnabled(false) }.getOrDefault(-1)
+                if (status == AudioEffect.SUCCESS && !controller.enabled) {
+                    onDiagnostic("Microphone: effect=AEC enabled=false (software AEC owns echo)")
+                    aec = controller
+                } else {
+                    onDiagnostic(
+                        "Microphone: effect=AEC could not be disabled status=$status; " +
+                            "dropping software AEC",
+                    )
+                    runCatching { controller.release() }
                     echoCanceller?.close()
                     echoCanceller = null
-                    Log.w(TAG, "microphone native echo canceller skipped: platform AEC could not be disabled")
+                    echoFrame = null
                 }
             }
         }
@@ -222,9 +290,9 @@ internal class MicrophoneUplink(
                 if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(sessionId) else null
             }
         }
+        // Noise suppression before the canceller distorts the echo it has to model; the software
+        // cancellers denoise after cancelling instead.
         val ns = if (echoCanceller != null) {
-            // Noise suppression before the canceller distorts the echo it has to model; Speex
-            // denoises after cancelling instead. Keep the controller so a fallback can re-enable it.
             configuredEffect("NS", false) {
                 if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(sessionId) else null
             }
@@ -240,25 +308,57 @@ internal class MicrophoneUplink(
     private fun enabledEffect(name: String, create: () -> AudioEffect?): AudioEffect? =
         configuredEffect(name, true, create)
 
-    private fun configuredEffect(name: String, enabled: Boolean, create: () -> AudioEffect?): AudioEffect? {
+    private fun configuredEffect(
+        name: String,
+        enabled: Boolean,
+        create: () -> AudioEffect?,
+    ): AudioEffect? {
         var effect: AudioEffect? = null
         try {
             effect = create()
             if (effect != null) {
                 val status = effect.setEnabled(enabled)
                 if (status == AudioEffect.SUCCESS && effect.enabled == enabled) {
-                    Log.i(TAG, "microphone effect=$name enabled=$enabled")
+                    onDiagnostic("Microphone: effect=$name enabled=$enabled")
                     return effect
                 }
-                Log.w(TAG, "microphone effect=$name could not be ${if (enabled) "enabled" else "disabled"} status=$status")
+                onDiagnostic("Microphone: effect=$name could not be set enabled=$enabled status=$status")
             } else {
-                Log.i(TAG, "microphone effect=$name unavailable")
+                onDiagnostic("Microphone: effect=$name unavailable")
             }
         } catch (error: RuntimeException) {
-            Log.w(TAG, "microphone effect=$name unavailable; continuing without it", error)
+            onDiagnostic("Microphone: effect=$name unavailable ${error.javaClass.simpleName}")
         }
         effect?.let(::releaseEffect)
         return null
+    }
+
+    /**
+     * The UNI-V has a four-mic array managed by the vendor voice engine. A third-party
+     * AudioRecord can end up on a different raw mix, so log exactly which input Android
+     * exposes, which one this recorder routed to, and how many channels the device reports.
+     */
+    private fun logInputDiagnostics(recorder: AudioRecord) {
+        val manager = runCatching { context?.getSystemService(AudioManager::class.java) }.getOrNull()
+        val inputs = runCatching {
+            manager?.getDevices(AudioManager.GET_DEVICES_INPUTS)?.joinToString(";") { device ->
+                "type=${device.type} id=${device.id} name=${device.productName} " +
+                    "ch=${device.channelCounts.joinToString("/")} " +
+                    "rates=${device.sampleRates.joinToString("/")}"
+            }
+        }.getOrNull()
+        val routed = runCatching {
+            recorder.routedDevice?.let { device ->
+                "type=${device.type} id=${device.id} name=${device.productName} " +
+                    "addr=${device.address} ch=${device.channelCounts.joinToString("/")}"
+            }
+        }.getOrNull()
+        onDiagnostic(
+            "Microphone: inputs=[${inputs ?: "unavailable"}] routed=[${routed ?: "none"}] " +
+                "channelCount=${recorder.channelCount} rate=${recorder.sampleRate} " +
+                "AEC+available=${AcousticEchoCanceler.isAvailable()} " +
+                "NS+available=${NoiseSuppressor.isAvailable()}",
+        )
     }
 
     private fun releaseEffect(effect: AudioEffect) {
@@ -271,34 +371,35 @@ internal class MicrophoneUplink(
 
     private fun capture(recorder: AudioRecord, socket: DatagramSocket) {
         val frame = ByteArray(config.frameBytes)
-        val readBuffer = ByteArray(maxOf(frame.size, MIN_READ_BYTES))
+        val channels = captureChannels
+        val selected = selectedMicChannel
+        val rawFrame = ByteArray(frame.size * channels / config.channels.coerceAtLeast(1))
+        val readBuffer = ByteArray(maxOf(rawFrame.size, MIN_READ_BYTES))
         val counters = MicrophoneCounters()
         val routeInfo = { routeType(recorder) }
-        var canceller = echoCanceller
-        val clock = canceller?.let { CaptureClock(config.sampleRate) }
-        val reference = canceller?.let { ShortArray(it.frameSamples) }
+        // Wall-clock pacing. A capture device that returns faster than the negotiated rate would
+        // otherwise make the phone play the microphone at that speed - the "it is all noise"
+        // voice clip. Frames that arrive ahead of their slot are dropped instead of sent, so the
+        // RTP timeline always matches real time whatever the device does.
+        val frameNanos = config.samplesPerPacket.toLong() * 1_000_000_000L / config.sampleRate
+        val clockBase = System.nanoTime()
+        var framesPaced = 0L
+        // Every assembled frame advances the capture timeline, including frames the pacing drops:
+        // the echo reference is looked up at this frame's own capture time, and doing that with a
+        // wall clock read at processing time made the reference jump by up to one read chunk
+        // (about 20 ms) from frame to frame - far too much jitter for an echo canceller, whose
+        // whole job is sample-accurate alignment.
+        var framesAssembled = 0L
         var filled = 0
-        var readRestarts = 0
         try {
             while (running.get()) {
                 stats.reading()
                 val count = recorder.read(readBuffer, 0, readBuffer.size, AudioRecord.READ_BLOCKING)
                 stats.read(count)
-                if (count > 0) clock?.read(recorder, count / 2)
                 if (count < 0) {
                     if (running.get()) {
                         Log.e(TAG, "microphone read failed code=$count")
                         stats.failure(MicrophoneFailureStage.READ, code = count)
-                    }
-                    // The first read after a head unit enters call mode can fail with
-                    // ERROR_INVALID_OPERATION, and capture used to end there for the whole call
-                    // (#647). Restart recording a few times before giving up.
-                    if (running.get() && count != AudioRecord.ERROR_DEAD_OBJECT &&
-                        readRestarts < MAX_READ_RESTARTS && restartRecording(recorder)
-                    ) {
-                        readRestarts++
-                        stats.restarted(readRestarts)
-                        continue
                     }
                     return
                 }
@@ -308,30 +409,26 @@ internal class MicrophoneUplink(
                 }
                 var offset = 0
                 while (offset < count && running.get()) {
-                    val copied = minOf(frame.size - filled, count - offset)
-                    readBuffer.copyInto(frame, filled, offset, offset + copied)
+                    val copied = minOf(rawFrame.size - filled, count - offset)
+                    readBuffer.copyInto(rawFrame, filled, offset, offset + copied)
                     filled += copied
                     offset += copied
-                    if (filled == frame.size) {
-                        if (canceller != null && clock != null && reference != null) {
-                            // Ask slightly ahead of the frame so speaker latency the clock misses stays inside the tail.
-                            echoReference?.read(reference, clock.frameEndNs(offset / 2) + ECHO_REFERENCE_LEAD_NS)
-                            val processed = try {
-                                canceller.process(frame, reference)
-                            } catch (error: RuntimeException) {
-                                Log.w(TAG, "microphone native echo processing failed; restoring platform AEC", error)
-                                false
-                            } catch (error: LinkageError) {
-                                Log.w(TAG, "microphone native echo processing unavailable; restoring platform AEC", error)
-                                false
-                            }
-                            if (!processed) {
-                                restorePlatformEchoCancellation()
-                                canceller = null
-                            }
+                    if (filled == rawFrame.size) {
+                        if (channels == 2 && config.channels == 1) {
+                            selectChannel(rawFrame, frame, selected)
+                        } else {
+                            rawFrame.copyInto(frame, 0, 0, frame.size)
                         }
-                        stats.level(frame)
-                        sendFrame(socket, counters, frame)
+                        val due = clockBase + (framesPaced + 1) * frameNanos
+                        val frameEndNs = clockBase + (framesAssembled + 1) * frameNanos
+                        framesAssembled++
+                        if (System.nanoTime() + frameNanos / 2 >= due) {
+                            processEcho(recorder, frame, frameEndNs)
+                            sendFrame(socket, counters, frame)
+                            framesPaced++
+                        } else {
+                            stats.pacedDrop()
+                        }
                         filled = 0
                     }
                 }
@@ -349,13 +446,43 @@ internal class MicrophoneUplink(
         }
     }
 
-    private fun restartRecording(recorder: AudioRecord): Boolean = try {
-        runCatching { recorder.stop() }
-        Thread.sleep(READ_RESTART_PAUSE_MILLIS)
-        recorder.startRecording()
-        recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING
-    } catch (error: IllegalStateException) {
-        false
+
+    /**
+     * Runs DiPlay's canceller on one captured frame; leaves the frame untouched otherwise.
+     *
+     * [frameEndNs] is this frame's capture time on the capture clock, not the time processing
+     * happens: the reference has to be looked up at the sample's own moment.
+     */
+    private fun processEcho(recorder: AudioRecord, frame: ByteArray, frameEndNs: Long) {
+        val canceller = echoCanceller ?: return
+        val reference = echoReference ?: return
+        val samples = echoFrame ?: return
+        if (!reference.read(samples, frameEndNs + canceller.referenceLeadNanos)) return
+        echoTuner?.beforeProcess(recorder, frame, samples)
+        runCatching { canceller.process(frame, samples) }.onFailure { error ->
+            // A native failure must not silence the call: fall back to the raw capture.
+            Log.w(TAG, "microphone echo canceller failed", error)
+            echoCanceller = null
+        }
+        echoTuner?.afterProcess(frame)
+    }
+
+    /** Stereo 16-bit capture -> the one mono 16-bit channel the iPhone negotiated. */
+    private fun selectChannel(stereo: ByteArray, mono: ByteArray, mode: Int) {
+        val samples = mono.size / 2
+        for (i in 0 until samples) {
+            val base = i * 4
+            val left = (stereo[base].toInt() and 0xff) or (stereo[base + 1].toInt() shl 8)
+            val right = (stereo[base + 2].toInt() and 0xff) or (stereo[base + 3].toInt() shl 8)
+            val value = when (mode) {
+                CallMicChannel.LEFT -> left
+                CallMicChannel.RIGHT -> right
+                CallMicChannel.MIX -> (left + right) / 2
+                else -> left
+            }
+            mono[i * 2] = value.toByte()
+            mono[i * 2 + 1] = (value shr 8).toByte()
+        }
     }
 
     private fun sendFrame(socket: DatagramSocket, counters: MicrophoneCounters, frame: ByteArray) {
@@ -370,7 +497,7 @@ internal class MicrophoneUplink(
                 socket = socket,
                 counters = counters,
                 body = body,
-                samples = config.rtpSamplesPerPacket,
+                samples = config.samplesPerPacket,
             )
         }
     }
@@ -398,33 +525,6 @@ internal class MicrophoneUplink(
     }
 
     private fun routeType(recorder: AudioRecord): Int? = runCatching { recorder.routedDevice?.type }.getOrNull()
-
-    /** Capture can continue with the same recorder if the optional native processor stops working. */
-    @Synchronized
-    private fun restorePlatformEchoCancellation() {
-        val current = echoCanceller ?: return
-        echoCanceller = null
-        current.close()
-        if (!running.get()) return // close/release already owns all recorder effects.
-        effects.filterIsInstance<NoiseSuppressor>().forEach { ns ->
-            runCatching { ns.setEnabled(true) }
-                .onFailure { Log.w(TAG, "microphone platform NS could not be restored", it) }
-        }
-        val aec = effects.filterIsInstance<AcousticEchoCanceler>().firstOrNull()
-        if (aec != null) {
-            val enabled = runCatching { aec.setEnabled(true) == AudioEffect.SUCCESS && aec.enabled }.getOrDefault(false)
-            if (enabled) {
-                Log.i(TAG, "microphone native echo processing stopped; platform AEC restored")
-                return
-            }
-            effects = effects - aec
-            releaseEffect(aec)
-        }
-        enabledEffect("AEC") {
-            if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(recorder!!.audioSessionId) else null
-        }?.let { effects = effects + it }
-        Log.i(TAG, "microphone native echo processing stopped; using platform effects")
-    }
 
     override fun close() {
         if (!running.compareAndSet(true, false)) {
@@ -458,8 +558,6 @@ internal class MicrophoneUplink(
         val currentEffects = effects
         effects = emptyList()
         currentEffects.forEach(::releaseEffect)
-        echoCanceller?.close()
-        echoCanceller = null
         val currentRecorder = recorder
         recorder = null
         try {
@@ -477,48 +575,20 @@ internal class MicrophoneUplink(
         val currentEncoder = opusEncoder
         opusEncoder = null
         currentEncoder?.close()
+        val currentTuner = echoTuner
+        echoTuner = null
+        runCatching { currentTuner?.close() }
+        val currentCanceller = echoCanceller
+        echoCanceller = null
+        echoFrame = null
+        runCatching { currentCanceller?.close() }
     }
 
     private companion object {
         const val TAG = "xcertplay-usb"
         const val MIN_READ_BYTES = 2_048
         const val CLOSE_JOIN_MILLIS = 500L
+        /** Speex adaptive filter tail, used only when WebRTC AECM is unavailable. */
         const val ECHO_TAIL_MILLIS = 250
-        const val ECHO_REFERENCE_LEAD_NS = 30_000_000L
-        const val MAX_READ_RESTARTS = 3
-        const val READ_RESTART_PAUSE_MILLIS = 50L
-    }
-}
-
-/**
- * When each captured microphone sample was heard, on System.nanoTime's clock. Uses the recorder's
- * timestamp when the platform has one, otherwise assumes the newest sample arrived [FALLBACK_LATENCY_NS] ago.
- */
-internal class CaptureClock(private val sampleRate: Int) {
-    private val timestamp = android.media.AudioTimestamp()
-    private var samplesRead = 0L
-    private var lastReadSamples = 0
-    private var lastReadEndNs = 0L
-
-    fun read(recorder: AudioRecord, samples: Int) {
-        samplesRead += samples
-        lastReadSamples = samples
-        val now = System.nanoTime()
-        val stamped = runCatching {
-            recorder.getTimestamp(timestamp, android.media.AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS
-        }.getOrDefault(false)
-        lastReadEndNs = if (stamped && timestamp.nanoTime > 0) {
-            timestamp.nanoTime + (samplesRead - timestamp.framePosition) * 1_000_000_000L / sampleRate
-        } else {
-            now - FALLBACK_LATENCY_NS
-        }
-    }
-
-    /** The capture time of the end of the first [samplesIntoRead] samples of the latest read. */
-    fun frameEndNs(samplesIntoRead: Int): Long =
-        lastReadEndNs - (lastReadSamples - samplesIntoRead).coerceAtLeast(0) * 1_000_000_000L / sampleRate
-
-    private companion object {
-        const val FALLBACK_LATENCY_NS = 20_000_000L
     }
 }

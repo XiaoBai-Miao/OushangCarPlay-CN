@@ -856,4 +856,23 @@
     <string name="cluster_gauge_tire_fr">FR</string>
     <string name="cluster_gauge_tire_rl">RL</string>
     <string name="cluster_gauge_tire_rr">RR</string>
+
+    <string name="nav_duck_percent_title">Music level during navigation prompts</string>
+    <string name="nav_duck_percent_value">%1$d%%</string>
+    <string name="nav_duck_percent_hint">Music is scaled to this level while a prompt plays and restored afterwards. The curve is dB-linear: 100% is the original level, each step down is about 1.5 dB, and 10% is about -24 dB (almost silent). The ceiling is 100% (no ducking); music is never boosted above its original level.</string>
+    <string name="nav_focus_title">Request navigation audio focus during prompts</string>
+    <string name="nav_focus_hint">On by default: wheel volume keys target navigation during a prompt. Some head units duck music themselves while that focus is held; turn it off to test or avoid that extra duck.</string>
+    <string name="nav_prompt_hold_title">Keep navigation keys / hold speed-volume media after prompts</string>
+    <string name="nav_prompt_hold_value">%1$d ms (%2$.1f s)</string>
+    <string name="nav_prompt_hold_hint">Default 2500 ms, maximum 2.5 s; 0 ms adds no tail. Timed from the last navigation PCM write: wheel keys keep targeting navigation and speed-volume media writes wait during this window. The 250 ms check adds 0–0.25 s before release. Too short may hand keys back to media between phrases; a drag takes effect on the next check, without reconnecting.</string>
+    <string name="call_mic_channel">Call microphone channel</string>
+    <string name="call_mic_channel_auto">Automatic (mono)</string>
+    <string name="call_mic_channel_left">Left channel</string>
+    <string name="call_mic_channel_right">Right channel</string>
+    <string name="call_mic_channel_mix">Left + right mix</string>
+    <string name="call_mic_channel_description">Chooses which microphone-array channel the call uplink sends to the iPhone. Only effective when the head unit exposes the array as stereo; applies to the next call without reconnecting.</string>
+    <string name="call_attenuation">Far-end call volume</string>
+    <string name="call_attenuation_description">Lowers the other side\'s voice without changing the vehicle call volume (0 dB is off). Keep 0 dB unless call audio is too loud or harsh.</string>
+    <string name="navigation_buffer">Navigation buffer</string>
+    <string name="navigation_buffer_hint">AudioTrack capacity for navigation and voice prompts. A larger value absorbs Wi-Fi packet gaps but adds prompt latency; applies to the next prompt.</string>
 </resources>

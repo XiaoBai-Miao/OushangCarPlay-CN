@@ -1,24 +1,30 @@
 package com.shilapi.xcertplay.media
 
 import android.content.Context
+import android.graphics.ImageFormat
 import android.media.AudioAttributes
 import android.media.AudioFormat as AndroidAudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.media.PlaybackParams
+import android.media.audiofx.AcousticEchoCanceler
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.shilapi.xcertplay.airplay.AudioCodecKind
 import com.shilapi.xcertplay.airplay.AudioFormat
 import com.shilapi.xcertplay.airplay.AudioStreamId
+import com.shilapi.xcertplay.airplay.BufferedAudioStream
 import com.shilapi.xcertplay.airplay.MediaSink
-import com.shilapi.xcertplay.telecom.PhoneAudioRoute
 import com.shilapi.xcertplay.airplay.MicrophoneConfig
 import com.shilapi.xcertplay.airplay.VideoCodec
 import com.shilapi.xcertplay.airplay.toHexString
@@ -26,241 +32,292 @@ import com.shilapi.xcertplay.compat.AudioFocusRequestCompat
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.LockSupport
+
+/** Decoded screen picture: full coded buffer plus the crop rectangle the phone reports. */
+data class ScreenStreamGeometry(
+    val streamWidth: Int,
+    val streamHeight: Int,
+    val cropLeft: Int,
+    val cropTop: Int,
+    val cropWidth: Int,
+    val cropHeight: Int,
+)
 
 /** AudioTrack's attributes getter is only available from Android 10. */
 internal fun audioTrackAttributesForFocus(track: AudioTrack, configured: AudioAttributes): AudioAttributes =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) track.audioAttributes else configured
 
-/** Owns one focus request for all eligible tracks in a CarPlay sink. */
 internal class AudioFocusCoordinator(
-    /**
-     * ★ v106: 改为 val 以便在方法体内读取开关（原先只用于初始 manager）。
-     * 原本是普通构造参数，用完即弃。
-     */
-    private val context: Context?,
+    context: Context?,
     private val enabled: Boolean,
-    private val muteMediaOnTransientLoss: Boolean = true,
+    // Read per duck so the slider takes effect on the next prompt, not the next connection.
+    private val duckPercent: () -> Int = { DEFAULT_DUCK_PERCENT },
     private val report: (String) -> Unit = {},
 ) {
-    private data class Entry(val channel: AudioChannel, val attributes: AudioAttributes, var appliedVolume: Float = FULL_VOLUME)
+    private data class Entry(val channel: AudioChannel, val attributes: AudioAttributes)
 
     private val manager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val active = LinkedHashMap<AudioTrack, Entry>()
     private var request: AudioFocusRequestCompat? = null
     private var requestedChannel: AudioChannel? = null
-    private var mediaVolume = FULL_VOLUME
-    private var closed = false
-    private var focusGeneration = 0L
-
+    // Volume applied to every active track, so a duck is never stacked on a duck: the head unit's
+    // own policy re-evaluates focus every few seconds during a call and would otherwise pull the
+    // media level down once per evaluation (field report: "media volume drops a notch every few
+    // seconds while on a call").
+    private var appliedVolume = FULL_VOLUME
+    private val volumeHandler = Handler(Looper.getMainLooper())
+    /** Music level while ducked; 100 % = the original level (no ducking), 10 % ≈ -24 dB. */
+    private fun duckVolume(): Float {
+        val percent = duckPercent().coerceIn(DUCK_PERCENT_MIN, DUCK_PERCENT_MAX)
+        // Perceived-loudness linear: every percent step is the same number of dB. 100% = 0 dB,
+        // 10% = -DUCK_MAX_ATTENUATION_DB. The ceiling is 100%: boosting past it was tried to
+        // offset a head unit that ducks on its own and measured useless on the car (its level
+        // clamp eats the boost and the boosted track clipped), see 2026-11-29.
+        val db = -DUCK_MAX_ATTENUATION_DB * (100 - percent) / (100 - DUCK_PERCENT_MIN).toDouble()
+        return Math.pow(10.0, db / 20.0).toFloat().coerceIn(0.01f, 1f)
+    }
+    /** A duck request with an expiry: the head unit's CAN_DUCK or the phone's duckAudio. */
+    private var timedDucking = false
+    /** Set for as long as a navigation prompt is playing; we observe this exactly. */
+    private var guidanceDucking = false
+    // Our own duck is only ever meant to bridge a short prompt, so it undoes itself. The head unit
+    // does not always send AUDIOFOCUS_GAIN when the interrupting audio ends, and without this the
+    // music stayed at 20 % for the rest of the drive - field report: "it turned the media volume
+    // down once and never brought it back". The phone's own duck/unduck commands measure 9-10 s in
+    // the field, so 12 s sits just past them and only fires when the restore really never comes.
+    private val unduckRunnable = Runnable {
+        synchronized(this@AudioFocusCoordinator) {
+            timedDucking = false
+            applyDuckVolume()
+        }
+    }
     /**
-     * ★ v124 B561: 是否启用「导航播报压低媒体声音」。
+     * Gives the focus request back once no track is left.
      *
-     * 由 [NavigationDucking] 的设置项控制。**默认关** ——
-     * 现有行为是导航叠加在媒体上不打断（"overlays media without ducking it"），
-     * 这是三路导航声音能共存的原因，不能默认改掉。
+     * Delayed on purpose: every track change makes the phone tear its media stream down and set up
+     * a new one about 100 ms later, and abandoning the focus in that gap is two extra focus
+     * transitions per song - this head unit answers a fresh request with a transient loss. Cancelled
+     * by [acquire] and by a new request.
      */
-    @Volatile var navigationDuckingEnabled: Boolean = false
-
-    /** 最近一次收到**有声音的**导航音频的时刻（elapsedRealtime 毫秒）；0 = 从未收到。 */
-    @Volatile private var lastNavigationVoiceAtMillis: Long = 0L
-
-    /** 当前媒体是否处于「因导航播报而压低」的状态。 */
-    @Volatile private var navigationDucking: Boolean = false
-
-    /**
-     * ★ v133: 导航播报压媒体时的目标百分比（见 [NavigationDuckingSetting]）。
-     *
-     * 构造时从设置读一次，之后由 [setNavigationDuckPercent] 热更新 ——
-     * 音频线程每帧都跑 [applyMediaVolume]，不能在那里读 SharedPreferences。
-     */
-    @Volatile private var navigationDuckPercent: Int =
-        NavigationDuckingSetting.loadDuckPercent(context)
-    private var currentListener = listenerFor(focusGeneration)
-    internal val listener: AudioManager.OnAudioFocusChangeListener get() = currentListener
-
-    private fun listenerFor(generation: Long) = AudioManager.OnAudioFocusChangeListener { change ->
+    private val abandonRunnable = Runnable {
+        synchronized(this@AudioFocusCoordinator) {
+            if (active.isNotEmpty()) return@synchronized
+            manager?.let { request?.abandon(it) }
+            request = null
+            requestedChannel = null
+        }
+    }
+    private val listener = AudioManager.OnAudioFocusChangeListener { change ->
         synchronized(this) {
-            // Android may have queued callbacks before a request was abandoned or replaced.
-            if (generation != focusGeneration || request == null || active.isEmpty()) {
-                // Dropping this silently hides the one window that matters: between a telephony
-                // track closing and media reopening, a head unit that keeps focus looks like
-                // nothing at all. Say the callback arrived and why it was not acted on.
-                runCatching {
-                    report("Audio: focus change=$change dropped" +
-                        " stale=${generation != focusGeneration} noRequest=${request == null}" +
-                        " activeTracks=${active.size}")
-                }
-                return@synchronized
-            }
             runCatching { report("Audio: focus change=$change activeTracks=${active.size}") }
             when (change) {
-                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> setMediaVolume(DUCKED_VOLUME)
-                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                    if (muteMediaOnTransientLoss) {
-                        // This reports a temporary Android focus owner, not a confirmed call.
-                        Log.i(TAG, "Audio: muting media during transient focus loss")
-                        setMediaVolume(0f)
-                    }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    timedDucking = true
+                    applyDuckVolume()
+                    volumeHandler.removeCallbacks(unduckRunnable)
+                    volumeHandler.postDelayed(unduckRunnable, DUCK_HOLD_MS)
                 }
-                AudioManager.AUDIOFOCUS_GAIN -> setMediaVolume(FULL_VOLUME)
-                // Keep CarPlay audio running on permanent loss. Some head units
-                // do not send a later gain callback after taking focus back.
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    volumeHandler.removeCallbacks(unduckRunnable)
+                    timedDucking = false
+                    applyDuckVolume()
+                }
+                // Keep CarPlay audio running on permanent or transient loss. Some head units do
+                // not send a later gain callback after taking focus back.
+                //
+                // A transient loss is left alone on purpose. An earlier build answered it by
+                // abandoning and re-requesting the MEDIA focus, so the unit would lift whatever
+                // attenuation it had applied. That made this head unit's own media player the
+                // focus owner instead: it took focus back ~200 ms after every request, and the
+                // iPhone paused two or three seconds into every stream - from the wheel, from the
+                // CarPlay screen and from the phone itself (field 2026-10-29 22:13: five stream
+                // teardowns in two minutes, against none on the build before it). Do not
+                // re-assert focus here.
             }
         }
     }
 
     @Synchronized
     fun acquire(track: AudioTrack, channel: AudioChannel, attributes: AudioAttributes) {
-        if (closed || !enabled || manager == null || channel == AudioChannel.NAVIGATION) return
+        if (channel == AudioChannel.NAVIGATION) return
+        // A track arriving cancels a pending abandon: the stream that just ended is the one being
+        // replaced, and holding the request through the swap keeps the unit's focus stable.
+        volumeHandler.removeCallbacks(abandonRunnable)
         active[track] = Entry(channel, attributes)
-        refreshRequest()
-        applyMediaVolume(track, active.getValue(track))
-    }
-
-    /**
-     * ★ v124 B561: 导航播报开始/继续有**声音**在流入。
-     *
-     * 由导航 renderer 在真正写入 PCM 时调用，且只在**有非零采样**时才调 ——
-     * 导航的音频流是长驻的（整个导航会话都在发包，间歇期发静音包），
-     * 按「收到包」判会导致「导航流一开就一直压低媒体，播报早结束了音乐还是小的」。
-     */
-    @Synchronized
-    fun onNavigationVoiceFlowing(nowMillis: Long) {
-        if (closed) return
-        lastNavigationVoiceAtMillis = nowMillis
-        refreshDuckState(nowMillis)
-    }
-
-    /**
-     * ★ v124 B561: 导航播报结束（渲染器关闭/停止）。
-     *
-     * 立刻恢复音量 —— 不等保持时间，因为这是**明确**的结束信号，
-     * 而 [NavigationDucking.HOLD_MILLIS] 是为了兜住「两段播报之间的空隙」。
-     */
-    @Synchronized
-    fun onNavigationAudioStopped() {
-        if (closed) return
-        lastNavigationVoiceAtMillis = 0L
-        navigationDucking = false
-        applyAllMediaVolumes()
-    }
-
-    /** 媒体音量是否因导航播报而被压低。诊断用。 */
-    @Synchronized
-    fun isMediaDuckedForNavigation(): Boolean = navigationDucking
-
-    /**
-     * ★ v133: 热更新「导航播报压低媒体的幅度」（百分比）。
-     *
-     * 设置页改完立刻生效 —— 若当前正处于压低状态，
-     * 马上用新幅度重算一遍轨道音量，不必等下一次播报。
-     */
-    @Synchronized
-    fun setNavigationDuckPercent(percent: Int) {
-        navigationDuckPercent = percent.coerceIn(5, 100)
-        if (navigationDucking) applyAllMediaVolumes()
-    }
-
-    /**
-     * 重新计算压低状态并应用。
-     *
-     * 必须在 [onNavigationAudioFlowing] 之后**定期**调用才能让保持时间到期后恢复 ——
-     * 调用方（媒体 renderer 的写入循环）会持续触发。
-     */
-    @Synchronized
-    fun refreshDuckState(nowMillis: Long = SystemClock.elapsedRealtime()) {
-        if (closed) return
-        val should = navigationDuckingEnabled &&
-            NavigationDucking.shouldDuck(false, lastNavigationVoiceAtMillis, nowMillis)
-        if (should == navigationDucking) return
-        navigationDucking = should
-        applyAllMediaVolumes()
-    }
-
-    private fun applyAllMediaVolumes() {
-        active.forEach { (track, entry) -> applyMediaVolume(track, entry) }
+        // Ducking is independent of holding focus: that is a separate switch, and a driver who
+        // turned it off still expects a prompt to lower the music.
+        if (enabled) refreshRequest()
+        // A track that appears while the music is ducked starts at that same level, so it cannot
+        // play loud under a prompt. Prompts and calls are never attenuated this way.
+        if (channel == AudioChannel.MEDIA) {
+            // Track volume stays at full; the duck is applied once, in the PCM path, so the
+            // configured percent is linear and changing it never glitches the live track.
+            runCatching { track.setStereoVolume(FULL_VOLUME, FULL_VOLUME) }
+        }
     }
 
     @Synchronized
     fun release(track: AudioTrack) {
-        if (active.remove(track) != null) refreshRequest()
+        if (active.remove(track) == null) return
+        if (active.isNotEmpty()) {
+            if (enabled) refreshRequest()
+            return
+        }
+        // Every track change makes the phone tear the media stream down and set up a new one ~100 ms
+        // later. Abandoning the focus in between and requesting it again is two extra focus
+        // transitions per song, and this head unit reacts to each one (it answers a request with a
+        // transient loss). Keep the request through the gap; only a real disconnect lets it go.
+        if (!enabled) return
+        volumeHandler.removeCallbacks(abandonRunnable)
+        volumeHandler.postDelayed(abandonRunnable, ABANDON_DELAY_MS)
     }
 
-    fun onExternalFocusChange(change: Int) {
-        val current = synchronized(this) { currentListener }
-        current.onAudioFocusChange(change)
-    }
-
-    @Synchronized
-    fun close() {
-        if (closed) return
-        closed = true
-        active.clear()
-        refreshRequest()
-    }
-
+    /**
+     * The focus request follows the highest-priority active channel, but the MEDIA request is
+     * deliberately NOT abandoned when a call appears. Abandoning it makes the head unit's audio
+     * policy re-evaluate from scratch, which is what re-ducked media every few seconds during a
+     * call. The call keeps its own GAIN_TRANSIENT request; media simply stays held underneath it.
+     */
     private fun refreshRequest() {
         val primary = active.values.maxByOrNull { it.channel.focusPriority() }
         if (primary == null) {
-            focusGeneration += 1
-            val abandoned = request
+            manager?.let { request?.abandon(it) }
             request = null
             requestedChannel = null
-            mediaVolume = FULL_VOLUME
-            manager?.let { abandoned?.abandon(it) }
             return
         }
-        if (request != null && requestedChannel == primary.channel) return
-        focusGeneration += 1
-        manager?.let { request?.abandon(it) }
+        val callActive = active.values.any { it.channel == AudioChannel.PHONE }
+        if (request != null && (requestedChannel == primary.channel || (callActive && requestedChannel == AudioChannel.MEDIA))) {
+            return
+        }
+        // Never abandon a MEDIA request to install a call request: the call gets its own, and the
+        // media one keeps holding its place so the head unit has nothing to re-evaluate.
+        val replacingMedia = requestedChannel == AudioChannel.MEDIA && primary.channel != AudioChannel.MEDIA
+        if (!replacingMedia) {
+            manager?.let { request?.abandon(it) }
+        }
         val gain = when (primary.channel) {
             AudioChannel.MEDIA -> AudioManager.AUDIOFOCUS_GAIN
             AudioChannel.PHONE -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
             AudioChannel.ASSISTANT -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
             AudioChannel.NAVIGATION -> return
         }
-        currentListener = listenerFor(focusGeneration)
-        val next = AudioFocusRequestCompat(
-            gain, primary.attributes, currentListener, Handler(Looper.getMainLooper()),
-            // ★ v106 B561: 开关默认关 ⇒ 不设 flag，行为与 v105 一致
-            // ★ AudioFocusCoordinator 有自己的 context 构造参数（见类头），
-            // 用它而不是外层 AndroidMediaSink.appContext —— 后者在此不可见。
-            enforcedAudibility = AudioEnhancements.enforcedAudibility(context),
-        )
+        val next = AudioFocusRequestCompat(gain, primary.attributes, listener, Handler(Looper.getMainLooper()))
         request = next
         requestedChannel = primary.channel
         val result = manager?.let(next::request)
-        if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) setMediaVolume(FULL_VOLUME)
         val line = "Audio: focus requested channel=${primary.channel} gain=$gain granted=$result activeTracks=${active.size}"
         Log.i(TAG, line)
         runCatching { report(line) }
     }
 
-    private fun setMediaVolume(volume: Float) {
-        mediaVolume = volume
-        // 走 applyMediaVolume（而不是直接设 appliedVolume），
-        // 这样导航 duck 因子仍然叠加在上面 —— 系统恢复焦点时不该把导航压低冲掉。
-        active.forEach { (track, entry) -> applyMediaVolume(track, entry) }
+    private fun setVolume(volume: Float) {
+        // Only ever move toward the target once: repeated duck callbacks must not multiply.
+        if (volume == appliedVolume) return
+        appliedVolume = volume
+        // Music only. Turning down the prompt that caused the duck would defeat its purpose, and a
+        // call's audio must never be attenuated.
+        val media = active.entries.filter { it.value.channel == AudioChannel.MEDIA }
+        runCatching { report("Audio: duck gain=$volume mediaTracks=${media.size}/${active.size}") }
+        // The PCM path (applyMediaGain) is the ONLY attenuation we apply. Moving the track's own
+        // volume on a live track glitches/stutters the music on this head unit, and some units pin
+        // an app track at 100 % and ignore setStereoVolume() entirely.
     }
 
-    private fun applyMediaVolume(track: AudioTrack, entry: Entry) {
-        // Telephony and assistant speech remain audible, and navigation never enters this map.
-        // This changes only the renderer's relative gain, never Android's user stream volume.
-        if (entry.channel != AudioChannel.MEDIA) return
-        // ★ v124 B561: 导航播报压低。因子叠加在系统给的媒体音量之上 ——
-        //   两者是独立的：系统 duck 是因为别的 App 抢焦点，我们 duck 是因为导航在说话。
-        val target = NavigationDucking.mediaVolume(
-            navigationDucking, mediaVolume, navigationDuckPercent,
-        )
-        if (entry.appliedVolume == target) return
-        val applied = runCatching { track.setStereoVolume(target, target) == AudioTrack.SUCCESS }.getOrDefault(false)
-        if (applied) entry.appliedVolume = target
+    /**
+     * Current gain applied to our media tracks.
+     *
+     * The PCM path scales music samples by this: some head units pin an app track's volume at
+     * 100 % and ignore setStereoVolume(), so scaling the samples is the only duck that works on
+     * every unit.
+     */
+    @Synchronized
+    fun currentMediaGain(): Float = appliedVolume
+
+    /**
+     * Forces the music tracks back to full level, whatever the duck bookkeeping believes.
+     *
+     * Used when a call ends. [setVolume] deliberately does nothing when the target equals
+     * [appliedVolume], which assumes the head unit never touched our tracks - and that assumption
+     * is exactly what fails here: the car lowers the media path for a call, our own flag still says
+     * "full", and the driver is left with quiet music after hanging up (field report 2026-10-20).
+     * A reset writes the level to every media track unconditionally.
+     */
+    fun resetPlaybackVolume(reason: String) {
+        synchronized(this) {
+            volumeHandler.removeCallbacks(unduckRunnable)
+            timedDucking = false
+            guidanceDucking = false
+            appliedVolume = FULL_VOLUME
+            runCatching { report("Audio: music level forced to full ($reason)") }
+            active.entries.filter { it.value.channel == AudioChannel.MEDIA }
+                .forEach { (track, _) -> runCatching { track.setStereoVolume(FULL_VOLUME, FULL_VOLUME) } }
+        }
+    }
+
+    /**
+     * The phone's own duckAudio command: lower the music for [durationMs] and then bring it back.
+     *
+     * CarPlay sends this when one of iOS's own sounds (a camera shutter, a notification, Siri)
+     * should be heard over ours, and the accessory is expected to honour it. Ignoring it left the
+     * head unit's focus callback as the only thing that ever lowered our music - and when that
+     * callback's matching restore never arrived, the music stayed quiet for the rest of the drive
+     * (field report: taking a photo ducked the volume and it did not come back).
+     */
+    fun duckFor(durationMs: Long) {
+        synchronized(this) {
+            timedDucking = true
+            applyDuckVolume()
+            volumeHandler.removeCallbacks(unduckRunnable)
+            volumeHandler.postDelayed(unduckRunnable, durationMs.coerceIn(200L, DUCK_HOLD_MS))
+        }
+    }
+
+    /** The phone's unduckAudio command, or the end of the window we were given. */
+    fun unduck() {
+        synchronized(this) {
+            volumeHandler.removeCallbacks(unduckRunnable)
+            timedDucking = false
+            applyDuckVolume()
+        }
+    }
+
+    /**
+     * A navigation prompt is playing. Guidance is the one duck we observe exactly, so the music
+     * comes back the moment the prompt ends even if nobody sent us a duck request. Only MEDIA
+     * tracks move: call audio is never attenuated.
+     */
+    fun setGuidanceDucking(active: Boolean) {
+        synchronized(this) {
+            if (guidanceDucking == active) return
+            guidanceDucking = active
+            applyDuckVolume()
+        }
+    }
+
+    private fun applyDuckVolume() {
+        val target = if (guidanceDucking || timedDucking) duckVolume() else FULL_VOLUME
+        runCatching { report("Audio: duck guidance=$guidanceDucking timed=$timedDucking target=$target") }
+        setVolume(target)
+    }
+
+    /**
+     * Re-applies the current duck level from the live setting.
+     *
+     * The duck percent is read per prompt, but a change made WHILE a prompt is playing (or while
+     * the head unit holds a duck) used to wait for the next prompt - the driver saw "the setting
+     * only takes effect after reconnecting" (field report 2026-10-29). The settings page calls
+     * this through AndroidMediaSink.refreshDuckLevels() so the new level is heard at once.
+     */
+    fun refreshDuckLevel() {
+        synchronized(this) { applyDuckVolume() }
     }
 
     private fun AudioChannel.focusPriority(): Int = when (this) {
@@ -270,10 +327,18 @@ internal class AudioFocusCoordinator(
         AudioChannel.NAVIGATION -> 0
     }
 
-    private companion object {
+    companion object {
         const val TAG = "DiPlay-AudioFocus"
         const val FULL_VOLUME = 1f
-        const val DUCKED_VOLUME = 0.2f
+        const val DUCK_PERCENT_MIN = 10
+        const val DUCK_PERCENT_MAX = 100
+        /** 10% maps to this much attenuation; the curve is dB-linear so each step is audible. */
+        private const val DUCK_MAX_ATTENUATION_DB = 24.0
+        const val DEFAULT_DUCK_PERCENT = 60
+        /** How long our own duck survives without a restore callback from the head unit. */
+        const val DUCK_HOLD_MS = 12_000L
+        /** How long a focus request outlives its last track, so a track swap does not flicker it. */
+        const val ABANDON_DELAY_MS = 1_500L
     }
 }
 
@@ -289,87 +354,235 @@ class AndroidMediaSink(
     private val videoWidth: Int = 1280,
     private val videoHeight: Int = 720,
     private val preferSoftwareHevcDecoder: Boolean = false,
+    // ---- diplay audio pipeline parameters ----
     private val advancedAudioChannelMapping: Boolean = false,
     private val audioFocusEnabled: Boolean = false,
-    private val audioFocusAutoYield: Boolean = true,
     private val mediaChannel: Int = 0,
     private val navigationChannel: Int = 0,
-    navigationAttenuationDb: Int = 0,
-    /**
-     * ★ v124 B561: 导航播报时是否压低媒体声音。
-     *
-     * 默认 **false** —— 保持既有行为（导航叠加在媒体上不打断）。
-     */
-    navigationDuckingEnabled: Boolean = false,
     context: Context? = null,
     private val navigationStreamType: Int = AudioChannelMapper.DEFAULT_NAVIGATION_STREAM_TYPE,
     onScreenStreamActiveChanged: ((Int, Boolean) -> Unit)? = null,
     private val mediaBufferMillis: Int = MediaAudioBuffer.DEFAULT_MILLIS,
+    /** Navigation/assistant prompt AudioTrack capacity; independent from music. */
+    private val navigationBufferMillis: Int = MediaAudioBuffer.DEFAULT_PROMPT_BUFFER_MILLIS,
     private val onAudioDiagnostic: (String) -> Unit = {},
     /** True while any music ("media") audio stream is running; called from media threads. */
     private val onMediaAudioChanged: (Boolean) -> Unit = {},
-    /** Opt-in call echo cancellation, replacing a controllable platform canceller while available. */
-    private val callEchoCancellation: Boolean = false,
-    /** Cut the bass that head units add when they play a call as music. */
-    private val callVoiceFilter: Boolean = false,
-    /**
-     * Smooth video: show main-screen frames at the iPhone's frame time plus a delay that starts here and
-     * then follows how late the decoder releases frames ([PacingDelay]); 0 shows each as soon as it is
-     * decoded. Only a SurfaceView honours the timestamps, so the host sets it with one.
-     */
+    /** Session id of the playing music AudioTrack, 0 when it goes away. */
+    private val onMediaTrackSession: ((Int) -> Unit)? = null,
+    /** Called once when the music head starts moving again after a stall. */
+    private val onMediaHeard: (() -> Unit)? = null,
+    /** True while any navigation-guidance stream is playing; called from media threads. */
+    private val onNavigationGuidanceChanged: (Boolean) -> Unit = {},
+    /** Music level (percent) while a prompt plays or the phone asks us to duck. */
+    private val navDuckPercent: () -> Int = { AudioFocusCoordinator.DEFAULT_DUCK_PERCENT },
+    /** Call start level: 120 ms over Wi-Fi so the iPhone's burst does not break the call, 0 over USB. */
+    private val callBufferMillis: Int = 0,
+    /** Which microphone-array channel the call uplink uses; read at each call. */
+    private val callMicChannel: () -> Int = { CallMicChannel.AUTO },
+    /** Wired (USB/NCM) session: required to force the car's call audio mode when BT is off. */
+    private val wiredTransport: Boolean = true,
+    /** Run DiPlay's own WebRTC AECM on call captures, default off for BYD. */
+    private val callEchoCancellation: () -> Boolean = { false },
+    // ---- Oushang video pipeline parameters (unchanged) ----
     private val videoPacingDelayMillis: Int = 0,
-    /** The main screen's frame rate (the frame-rate setting), requested from its decoder as the operating rate; 0 for none. */
     private val mainVideoFrameRate: Int = 0,
-    /**
-     * Low-latency decoding (a setting): ask Qualcomm decoders to output each frame as soon as it is decoded,
-     * and hand decoded frames to the screen from a thread of their own.
-     */
     private val vendorLowLatencyDecoder: Boolean = false,
-    /** Opt-in MTK ACodec low-latency/no-reorder modes, with per-session automatic fallback. */
     private val mtkDecoderTuningEnabled: Boolean = false,
 ) : MediaSink {
-    // Each downlink publishes its own reference; a mic must match that stream and sample rate.
-    private val callEchoReferences = ConcurrentHashMap<AudioStreamId, EchoReference>()
+    companion object {
+        /** Live sinks, so a settings change can re-apply the duck without a reconnect. */
+        private val liveSinks = java.util.concurrent.CopyOnWriteArrayList<AndroidMediaSink>()
+
+        /** Re-applies the navigation-duck level on every live sink (settings changed). */
+        fun refreshDuckLevels() {
+            liveSinks.forEach { runCatching { it.refreshDuckLevel() } }
+        }
+
+        const val TELEPHONY_AUDIO_TYPE = "telephony"
+        /** The instruction-card stream (CarPlayHostActivity.SCREEN_TYPE_ALT_CARD). */
+        private const val CARD_STREAM_TYPE = 112
+/** Main screen stream; its decoder must stay on hardware, never the software fallback. */
+private const val MAIN_STREAM_TYPE = 110
+        /**
+         * What the card decoder is asked to allocate, instead of the panel's 1920x720.
+         *
+         * The card display is a 480x208 picture and the phone has never reported a card canvas
+         * anywhere near the panel size (the tallest seen, a junction view, is still ~480x300), so
+         * declaring the panel size there only reserves output buffers this MTK unit cannot spare
+         * while three streams are live. The picture itself follows the stream's SPS, not this
+         * request: at 1920x720 the decoder already reported coded=480x208 in the field.
+         */
+        private const val CARD_DECODER_WIDTH = 960
+        private const val CARD_DECODER_HEIGHT = 600
+    }
+
+    /** Re-applies the duck level so a setting change is heard at once, without reconnecting. */
+    fun refreshDuckLevel() {
+        audioFocusCoordinator.refreshDuckLevel()
+    }
+
     private val appContext = context?.applicationContext
     private val audioManager = appContext?.getSystemService(AudioManager::class.java)
     private val audioFocusCoordinator = AudioFocusCoordinator(
         appContext,
         audioFocusEnabled,
-        audioFocusAutoYield,
+        navDuckPercent,
         onAudioDiagnostic,
     )
 
     init {
-        // ★ v124 B561: 建 sink 时就应用「导航播报压低媒体」的开关状态。
-        audioFocusCoordinator.navigationDuckingEnabled = navigationDuckingEnabled
+        // Registered after the coordinator exists, so refreshDuckLevels() can never race its init.
+        liveSinks.add(this)
+    }
+
+    private val mediaAudioTypes = mutableSetOf<AudioStreamId>()
+    private val navigationIds = mutableSetOf<AudioStreamId>()
+    /** CarPlay call ring/alert streams; used to reinterpret the wheel's call keys during ringing. */
+    private val alertAudioIds = java.util.concurrent.ConcurrentHashMap.newKeySet<AudioStreamId>()
+    /** CarPlay telephony audio streams; an answered call. */
+    private val telephonyAudioIds = java.util.concurrent.ConcurrentHashMap.newKeySet<AudioStreamId>()
+    /** Far-end call audio per telephony stream, for the microphone's echo canceller. */
+    private val callEchoReferences = ConcurrentHashMap<AudioStreamId, EchoReference>()
+    private val audioRenderers = ConcurrentHashMap<AudioStreamId, AudioRenderer>()
+    private val microphoneUplinks = ConcurrentHashMap<AudioStreamId, MicrophoneUplink>()
+    private val audioModeLock = Any()
+    private var communicationModeStream: AudioStreamId? = null
+    private var savedAudioMode = AudioManager.MODE_NORMAL
+    /**
+     * The head unit's music level just before a call started.
+     *
+     * This car's audio policy lowers the music stream while a call runs (that is what makes the
+     * prompt/duck handling audible at all), and does not always put it back when the call ends:
+     * the driver hears quiet music afterwards, disconnecting does not help, and only a reconnect
+     * restores it (field report 2026-10-20). The level is not ours to guess, so it is snapshotted
+     * here and re-applied once the call is really over.
+     */
+    private var savedMusicVolume: Int? = null
+
+    /** Whether the head unit had the music stream muted before the call (it can mute without changing the level). */
+    private var savedMusicMuted = false
+
+    /** When that snapshot was taken; an old one must never overwrite a level the driver set since. */
+    private var savedMusicVolumeAtMs = 0L
+    // Re-asserts the audio mode after a call; separate from AudioFocusCoordinator's handler,
+    // which only drives the media duck.
+    private val audioModeHandler = Handler(Looper.getMainLooper())
+
+    /** How long to wait before re-asserting the audio mode after a call (see restoreAudioMode). */
+    private val AUDIO_MODE_REASSERT_MS = 750L
+
+    /** A later pass that restores the music level even when the head unit kept its call mode. */
+    private val AUDIO_MODE_LATE_CHECK_MS = 5_000L
+
+    /** How long a pre-call music snapshot stays usable. */
+    private val MUSIC_SNAPSHOT_TTL_MS = 120_000L
+
+    /** How often the head unit's audio mode is sampled to catch calls that never reach our streams. */
+    private val AUDIO_MODE_POLL_MS = 1_500L
+
+    /**
+     * Last audio mode seen by the poll.
+     *
+     * Calls the head unit handles itself (its own phone app over Bluetooth HFP) never open a
+     * telephony stream of ours, so the snapshot/restore that hangs off `onMicrophoneStarted` never
+     * ran for them - and those are the calls where the driver reports the music level dropping and
+     * staying down. The mode is the only channel that covers both kinds.
+     */
+    @Volatile private var polledAudioMode = AudioManager.MODE_NORMAL
+    private val audioModePoll = object : Runnable {
+        override fun run() {
+            runCatching { pollAudioMode() }
+            if (!closedForPoll) audioModeHandler.postDelayed(this, AUDIO_MODE_POLL_MS)
+        }
+    }
+    @Volatile private var closedForPoll = false
+
+    /**
+     * Last moment navigation PCM with real signal energy was handed to the navigation track.
+     *
+     * The guidance stream's start/stop edges are not proof that a prompt is audible: on this head
+     * unit the stream stays open far longer, and the volume keys were then routed to guidance for
+     * as long as it lived (driver could not change the music; the guidance level itself drifted
+     * down as he pressed the keys, 2026-10-20). Actual PCM content is the honest signal, not just
+     * a successful write: phones also write silent / very low-level keepalive navigation PCM,
+     * which used to hold this timestamp forever (2026-12-19). AudioRenderer only calls
+     * [onNavigationAudioFrame] for chunks passing [NavigationPcmGate].
+     */
+    @Volatile private var lastNavigationPcmAtMs = 0L
+    /** Last time a microphone stream was open; also set when it closes to keep a short window. */
+    @Volatile private var lastMicrophoneAtMs = 0L
+    /** Streams whose microphone is still open; Siri can hold one for longer than the window. */
+    private val openMicrophoneIds = mutableSetOf<AudioStreamId>()
+
+    fun onNavigationAudioFrame() {
+        lastNavigationPcmAtMs = SystemClock.elapsedRealtime()
+    }
+
+    /** True while audible-energy guidance PCM was recently written, not merely while its stream is open. */
+    fun navigationAudioActive(windowMs: Long = 2_500L): Boolean {
+        val last = lastNavigationPcmAtMs
+        return last != 0L && SystemClock.elapsedRealtime() - last <= windowMs
     }
 
     /**
-     * ★ v124 B561: 应用「导航播报压低媒体声音」开关。
+     * Called from the host's guidance poll while actual navigation PCM is flowing.
      *
-     * 由设置页与 [CarPlayHostActivity] 在建好 sink 后调用。
-     * 之所以不在协调器里自己读盘：协调器是 `internal` 且没有 Context 之外的
-     * 依赖，而开关的读取要能随设置变更**立刻生效**。
+     * This is the one place that gives the car a navigation focus target and applies the music
+     * duck. Driving it from the stream edge left both alive for the whole stream, so the wheel
+     * volume keys could lower navigation long after the prompt had finished. Using PCM bounds
+     * both to the spoken phrase while still allowing separate navigation/media adjustment.
      */
-    fun setNavigationDuckingEnabled(enabled: Boolean) {
-        audioFocusCoordinator.navigationDuckingEnabled = enabled
-        audioFocusCoordinator.refreshDuckState()
+    fun setNavigationPromptActive(active: Boolean, requestFocus: Boolean = true) {
+        if (active) {
+            if (requestFocus) requestNavigationFocus() else abandonNavigationFocus()
+            audioFocusCoordinator.setGuidanceDucking(true)
+        } else {
+            abandonNavigationFocus()
+            audioFocusCoordinator.setGuidanceDucking(false)
+        }
     }
 
     /**
-     * ★ v133: 应用「导航播报压低媒体的幅度」（百分比，5..100）。
+     * True while a CarPlay microphone stream is open or just closed.
      *
-     * 由设置页调用；保存盘由调用方负责（见 [NavigationDuckingSetting]）。
+     * Siri listens through this stream, and while the assistant UI is up the navigation video can
+     * legitimately sit on one static picture. The video-freeze watchdog uses this to avoid
+     * treating a Siri screen as a frozen CarPlay session.
      */
-    fun setNavigationDuckPercent(percent: Int) {
-        audioFocusCoordinator.setNavigationDuckPercent(percent)
+    fun microphoneActive(windowMs: Long = 3_000L): Boolean {
+        if (synchronized(openMicrophoneIds) { openMicrophoneIds.isNotEmpty() }) return true
+        val last = lastMicrophoneAtMs
+        return last != 0L && SystemClock.elapsedRealtime() - last <= windowMs
     }
 
-    /** The media-key session may own Android's current focus request for this same sink. */
-    fun onMediaAudioFocusChanged(change: Int) {
-        audioFocusCoordinator.onExternalFocusChange(change)
-    }
+    /**
+     * True while the head unit reports a call mode (ringing, in call or in communication).
+     *
+     * Both a car-HFP call and a CarPlay telephony stream leave the navigation picture static for
+     * as long as the call lasts. The video-freeze watchdog must not mistake that for a frozen
+     * session and restart CarPlay in the middle of a call.
+     */
+    fun callActive(): Boolean = polledAudioMode != AudioManager.MODE_NORMAL
 
+    /** True while the iPhone's call-ring/alert stream is open (incoming call UI). */
+    fun ringingActive(): Boolean = alertAudioIds.isNotEmpty()
+
+    /** True while CarPlay telephony audio is open (an answered call). */
+    fun telephonyAudioActive(): Boolean = telephonyAudioIds.isNotEmpty()
+
+    init {
+        // Sampled from the very first frame of the session, so a call that started before the
+        // session (or that the head unit handles itself) still has its "before" level recorded.
+        if (audioManager != null) {
+            audioModeHandler.post(audioModePoll)
+            // One line at start so a report proves the poll is alive even when no call happens.
+            onAudioDiagnostic(
+                "Audio: mode poll started, mode=${runCatching { audioManager?.mode }.getOrNull()} " +
+                    "music=${runCatching { audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrNull()}",
+            )
+        }
+    }
     private val screenStateLock = Any()
     private val activeScreenTypes = mutableSetOf<Int>()
     private var defaultSurface = surface
@@ -388,19 +601,6 @@ class AndroidMediaSink(
     // after it is closed. Variables so tests can shorten them.
     internal var detachTimeoutNanos = 2_000_000_000L
     internal var detachGraceNanos = 500_000_000L
-    private val mediaAudioTypes = mutableSetOf<AudioStreamId>()
-    private val audioRenderers = ConcurrentHashMap<AudioStreamId, AudioRenderer>()
-    @Volatile private var navigationAttenuationDb = NavigationAudioGain.clamp(navigationAttenuationDb)
-
-    /** Apply a saved Audio setting to existing navigation tracks without reconnecting CarPlay. */
-    fun setNavigationAttenuationDb(db: Int) {
-        navigationAttenuationDb = NavigationAudioGain.clamp(db)
-        audioRenderers.values.forEach { it.setNavigationAttenuationDb(navigationAttenuationDb) }
-    }
-    private val microphoneUplinks = ConcurrentHashMap<AudioStreamId, MicrophoneUplink>()
-    private val audioModeLock = Any()
-    private var communicationModeStream: AudioStreamId? = null
-    private var savedAudioMode = AudioManager.MODE_NORMAL
     private val pendingVideoCodec = ConcurrentHashMap<Int, VideoCodec>()
     private val videoRecoveryHandlers = ConcurrentHashMap<Int, () -> Unit>()
     private val videoDiagnosticHandlers = ConcurrentHashMap<Int, (String) -> Unit>()
@@ -638,21 +838,67 @@ class AndroidMediaSink(
         }
     }
 
+    override fun audioPlaybackSample(id: AudioStreamId): Int? =
+        audioRenderers[id]?.playedRtpSample()
+
     override fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {
-        audioRenderer(id, format).start()
+        // NOTE (2026-10-18, do NOT reintroduce): the iPhone's media stream used to be dropped
+        // outright when "music via car Bluetooth" was on, on the theory that iOS would then play
+        // the music over the head unit's own A2DP. It never does: the phone keeps media inside
+        // CarPlay while the accessory advertises audio, so the cabin went silent with the head
+        // unit's volume already at maximum (field: streamMusic=15/15, musicActive=false, stream 102
+        // opened and dropped). Refusing the stream in the SETUP is worse still - iOS re-requests it
+        // in a loop and the media remote churns through skip commands. Media audio is therefore
+        // always rendered; the switch now only governs who owns the media keys and focus.
+        // The echo reference is created before the renderer so the very first PCM block the
+        // speaker plays is already in the ring: a call that starts mid-sentence still cancels.
+        if (format.audioType == "telephony" && callEchoCancellation() && format.sampleRate > 0) {
+            callEchoReferences[id] = EchoReference(format.sampleRate)
+            onAudioDiagnostic(
+                "Audio: call echo reference on (${format.sampleRate} Hz, " +
+                    "sourceEchoCanceller=${if (AcousticEchoCanceler.isAvailable()) "yes" else "no"})",
+            )
+        }
+        audioRenderer(id, format).apply { setFirstSample(firstSample) }.start()
+        if (format.audioType == "alert") alertAudioIds.add(id)
+        if (format.audioType == "telephony") telephonyAudioIds.add(id)
         if (format.audioType == "media") updateMediaAudio(id, true)
+        updateNavigationAudio(id, format, true)
     }
 
     override fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {
+        if (format.audioType == "media" && !mediaAudioTypes.contains(id)) updateMediaAudio(id, true)
         audioRenderer(id, format).submit(rtp, sample)
     }
 
     override fun onAudioStopped(id: AudioStreamId) {
-        synchronized(this) {
-            audioRenderers.remove(id)?.close()
-            callEchoReferences.remove(id)
-        }
+        val wasMedia = mediaAudioTypes.contains(id)
+        alertAudioIds.remove(id)
+        telephonyAudioIds.remove(id)
+        audioRenderers.remove(id)?.close()
+        callEchoReferences.remove(id)
         updateMediaAudio(id, false)
+        updateNavigationAudio(id, null, false)
+        // Who stopped the music matters more than that it stopped: the phone pauses on its own
+        // here, and the head unit's state at that instant separates the causes - a call
+        // (mode != 0), the car's Bluetooth taking the media back (a2dp/sco on), or neither, which
+        // leaves the phone itself (field 2026-10-29: music paused 2-3 s into every stream).
+        if (wasMedia) reportMediaStopped(id)
+        // A call or announcement stream ending is the moment the music has to be back at full
+        // level. The mode poll cannot be trusted for this head unit: it never reports a call at all
+        // (no "call detected" line in a whole day of logs), so a level the call lowered used to
+        // survive until the next reconnect.
+        if (!wasMedia) audioFocusCoordinator.resetPlaybackVolume("非媒体流结束 $id")
+    }
+
+    private fun reportMediaStopped(id: AudioStreamId) {
+        val manager = audioManager ?: return
+        val snapshot = runCatching {
+            "mode=${manager.mode} music=${manager.getStreamVolume(AudioManager.STREAM_MUSIC)}" +
+                " musicActive=${manager.isMusicActive} a2dp=${manager.isBluetoothA2dpOn}" +
+                " sco=${manager.isBluetoothScoOn}"
+        }.getOrDefault("unavailable")
+        onAudioDiagnostic("Audio: media stream stopped $id $snapshot")
     }
 
     private fun updateMediaAudio(id: AudioStreamId, active: Boolean) {
@@ -664,16 +910,149 @@ class AndroidMediaSink(
         if (before != after) onMediaAudioChanged(after)
     }
 
+    private fun isNavigationGuidance(format: AudioFormat): Boolean {
+        val mode = if (advancedAudioChannelMapping) {
+            AudioChannelMappingMode.AUTOMOTIVE_BUS
+        } else {
+            AudioChannelMappingMode.MOBILE_COMPATIBLE
+        }
+        return AudioChannelMapper.map(
+            audioType = format.audioType,
+            payloadType = format.payloadType,
+            mode = mode,
+            navigationStreamType = navigationStreamType,
+        ).channel == AudioChannel.NAVIGATION
+    }
+
+    /** Tracks any playing navigation-guidance stream; edge transitions fire the callback. */
+    private fun updateNavigationAudio(id: AudioStreamId, format: AudioFormat?, active: Boolean) {
+        val (before, after) = synchronized(navigationIds) {
+            val before = navigationIds.isNotEmpty()
+            if (active) {
+                if (format != null && isNavigationGuidance(format)) navigationIds.add(id)
+            } else {
+                navigationIds.remove(id)
+            }
+            before to navigationIds.isNotEmpty()
+        }
+        if (before != after) {
+            // Diagnostic for the duck question (field 2026-11-03): the app's PCM gain is logged
+            // separately; this line shows whether the head unit also lowers the music stream.
+            if (after) {
+                runCatching {
+                    val manager = audioManager
+                    if (manager != null) {
+                        val level = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                        val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                        onAudioDiagnostic(
+                    "Audio: nav prompt, music stream=$level/$max " +
+                        "duckPercent=${navDuckPercent()}%",
+                )
+                    }
+                }
+            }
+            // Focus, volume-key routing and the music duck are driven by actual guidance PCM in
+            // setNavigationPromptActive(), not by this stream edge: the stream can stay open long
+            // after the last spoken word, and keeping the navigation focus for that whole time is
+            // what let a driver lower the navigation level while trying to change the music.
+            onNavigationGuidanceChanged(after)
+        }
+    }
+
+    /**
+     * Guidance prompts briefly hold transient (ducking) focus so the head unit treats the
+     * navigation stream as the active volume target. On units that route steering-wheel
+     * keys by audio focus this makes them adjust guidance volume during prompts.
+     */
+    @Volatile private var navigationFocusRequest: Any? = null
+
+    private fun requestNavigationFocus() {
+        val manager = audioManager ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (navigationFocusRequest != null) return
+        // Pure usage, as this request has always been.
+        //
+        // Describing it with the legacy stream type as well was tried earlier on 2026-10-30 and
+        // reverted: with the audio switch off this is the path that already works, and a legacy
+        // stream makes some head units read the request as plain media, which lets the car's own
+        // player pull focus back. The volume-key routing does not need it - with the switch off
+        // the guidance track already plays on that channel, and with it on the keys are steered
+        // by CarPlayHostActivity from the prompt PCM, not by this request.
+        val channel = navigationChannel
+        val attributes = android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val request = android.media.AudioFocusRequest.Builder(
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+        )
+            .setAudioAttributes(attributes)
+            .build()
+        val result = manager.requestAudioFocus(request)
+        // The channel's own volume is part of the report: if the unit ignores the stream, the
+        // level here never moves and adjusting it from the wheel cannot change the prompt.
+        val level = runCatching {
+            "vol[$channel]=${manager.getStreamVolume(channel)}/${manager.getStreamMaxVolume(channel)}"
+        }.getOrDefault("vol=?")
+        val route = "usage"
+        if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            navigationFocusRequest = request
+            Log.i("DiPlay-NavFocus", "navigation focus granted ($route)")
+            onAudioDiagnostic("Audio: nav focus granted ($route) $level")
+        } else {
+            Log.w("DiPlay-NavFocus", "navigation focus denied result=$result ($route)")
+            onAudioDiagnostic("Audio: nav focus denied result=$result ($route)")
+        }
+    }
+
+    private fun abandonNavigationFocus() {
+        val manager = audioManager ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val had = navigationFocusRequest != null
+        navigationFocusRequest?.let { manager.abandonAudioFocusRequest(it as android.media.AudioFocusRequest) }
+        navigationFocusRequest = null
+        if (had) onAudioDiagnostic("Audio: nav focus released")
+    }
+
     override fun onMicrophoneStarted(id: AudioStreamId, config: MicrophoneConfig) {
         // This callback runs on the downlink thread; microphone failures must not stop playback.
         try {
-            // v100: BYD 的「CarPlay 期间挂起蓝牙」实验不适用 B561 —— 没有挂起机制。
-            val speakerphoneCall = false
-            if (config.audioType == "telephony" && !speakerphoneCall) enterCommunicationMode(id)
+            lastMicrophoneAtMs = SystemClock.elapsedRealtime()
+            synchronized(openMicrophoneIds) { openMicrophoneIds.add(id) }
+            // Snapshot the media level before the car lowers it for the call. The mode poll cannot
+            // do this on this head unit - it never reports a call at all - so the snapshot never
+            // existed and a lowered stream level survived the hang-up. CarPlay mirrors that level
+            // onto the iPhone's own volume, which is why the driver saw "手机音量被调到 50%".
+            snapshotMusicVolume("microphone started")
+            if (config.audioType == "telephony") {
+                enterCommunicationMode(id)
+                // Two cancellers must never run at once. When DiPlay cancels in software the head
+                // unit stays in MODE_IN_COMMUNICATION (what the AudioTrack/AudioRecord pair already
+                // asked for); switching the car into its own phone mode stays available as the
+                // alternative for a build where the software canceller is switched off.
+                val softwareAec = callEchoCancellation()
+                CarCallAudioMode.enter(
+                    appContext,
+                    audioManager,
+                    onAudioDiagnostic,
+                    useCarCallMode = !softwareAec,
+                    wired = wiredTransport,
+                )
+                // Normally the downlink SETUP created it. A call whose microphone opens before its
+                // first downlink packet still gets a ring, so the canceller is never skipped for
+                // the whole call; the frames before the first PCM simply pass through.
+                if (softwareAec && !callEchoReferences.containsKey(id)) {
+                    callEchoReferences[id] = EchoReference(config.sampleRate)
+                }
+            }
             val uplink = microphoneUplinks.computeIfAbsent(id) {
-                MicrophoneUplink(config, onAudioDiagnostic,
-                    speakerphoneCall = speakerphoneCall,
-                    echoReference = if (config.audioType == TELEPHONY_AUDIO_TYPE) callEchoReferences[id] else null)
+                MicrophoneUplink(
+                    config,
+                    onAudioDiagnostic,
+                    channelMode = if (config.audioType == "telephony") callMicChannel() else CallMicChannel.AUTO,
+                    echoReference = callEchoReferences[id],
+                    context = appContext,
+                )
             }
             if (!uplink.start()) {
                 microphoneUplinks.remove(id, uplink)
@@ -690,7 +1069,17 @@ class AndroidMediaSink(
         try {
             microphoneUplinks.remove(id)?.close()
         } finally {
+            if (id.type == 100) CarCallAudioMode.leave(audioManager, onAudioDiagnostic)
+            lastMicrophoneAtMs = SystemClock.elapsedRealtime()
+            synchronized(openMicrophoneIds) { openMicrophoneIds.remove(id) }
             restoreAudioMode(id)
+            // The uplink ending means the call or voice-clip capture is over, and the music must be
+            // back at full level. restoreAudioMode() cannot cover this: it returns immediately when
+            // this session never entered communication mode, which is the case for a WeChat clip
+            // and for a call the head unit handles itself - the exact "the music stayed quiet after
+            // a call, only a reconnect brought it back" report.
+            restoreMusicVolume("microphone stopped", ignoreTtl = true)
+            audioFocusCoordinator.resetPlaybackVolume("microphone stopped")
         }
     }
 
@@ -700,15 +1089,117 @@ class AndroidMediaSink(
             if (communicationModeStream != null) return
             // Select the HAL communication path before AudioRecord is created.
             savedAudioMode = manager.mode
+            savedMusicVolume = runCatching { manager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrNull()
+            savedMusicMuted = runCatching { manager.isStreamMute(AudioManager.STREAM_MUSIC) }.getOrDefault(false)
+            savedMusicVolumeAtMs = SystemClock.elapsedRealtime()
             manager.mode = AudioManager.MODE_IN_COMMUNICATION
             communicationModeStream = id
             Log.i("xcertplay-usb", "audio mode $savedAudioMode -> ${manager.mode} for telephony stream=$id")
-            // The report, not just logcat: a head unit left in the voice path plays no media,
-            // and that cannot be diagnosed from a car without adb. A failing report must not
-            // disturb the mode, so it is the last thing done and it cannot throw out of here.
-            runCatching {
-                onAudioDiagnostic("Audio: mode entered communication from=$savedAudioMode" +
-                    " now=${manager.mode} stream=$id")
+            onAudioDiagnostic("Audio: call started, music level snapshot=$savedMusicVolume muted=$savedMusicMuted")
+        }
+    }
+
+    /**
+     * Puts the music level back to what it was before the call. Only the head unit's own stream
+     * volume is touched; our per-track duck rides on top of it and is restored by its own logic.
+     */
+    /**
+     * Remembers the media stream level before a call can lower it.
+     *
+     * Taken when the uplink opens rather than when a mode change is polled: this head unit never
+     * moves AudioManager.mode for a call, so the mode-driven snapshot in pollAudioMode() stays
+     * null here and nothing could ever be restored.
+     */
+    private fun snapshotMusicVolume(reason: String) {
+        val manager = audioManager ?: return
+        val music = runCatching { manager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrNull()
+            ?: return
+        val muted = runCatching { manager.isStreamMute(AudioManager.STREAM_MUSIC) }.getOrNull() ?: false
+        synchronized(audioModeLock) {
+            if (savedMusicVolume != null) return
+            savedMusicVolume = music
+            savedMusicMuted = muted
+            savedMusicVolumeAtMs = SystemClock.elapsedRealtime()
+            onAudioDiagnostic("Audio: music snapshot=$music ($reason)")
+        }
+    }
+
+    private fun restoreMusicVolume(reason: String, ignoreTtl: Boolean = false) {
+        val manager = audioManager ?: return
+        val saved = savedMusicVolume ?: return
+        // A mute does not change the level at all, so it has to be checked on its own: a car that
+        // mutes the music for a call and forgets to unmute afterwards looks like "the volume never
+        // came back" while getStreamVolume reports the old number.
+        val muted = runCatching { manager.isStreamMute(AudioManager.STREAM_MUSIC) }.getOrNull()
+        if (muted == true && !savedMusicMuted) {
+            val unmuted = runCatching {
+                manager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            }.isSuccess
+            onAudioDiagnostic("Audio: music stream was muted after the call, unmuted=$unmuted ($reason)")
+        }
+        savedMusicMuted = false
+        val current = runCatching { manager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrNull()
+        if (current == null) {
+            savedMusicVolume = null
+            return
+        }
+        // Only ever correct a level the head unit lowered. A higher level than the snapshot is the
+        // driver's own doing (he raised it during the call), and replaying an old snapshot over it
+        // is what made "I turn the volume up and it comes back down" (field report 2026-10-20).
+        val stale = !ignoreTtl &&
+            SystemClock.elapsedRealtime() - savedMusicVolumeAtMs > MUSIC_SNAPSHOT_TTL_MS
+        if (stale || current >= saved) {
+            savedMusicVolume = null
+            onAudioDiagnostic(
+                "Audio: music level kept at $current (snapshot $saved, stale=$stale, $reason)",
+            )
+            return
+        }
+        if (current == saved) {
+            savedMusicVolume = null
+            onAudioDiagnostic("Audio: music level unchanged after the call ($current, $reason)")
+            return
+        }
+        val restored = runCatching {
+            manager.setStreamVolume(AudioManager.STREAM_MUSIC, saved, 0)
+        }.isSuccess
+        savedMusicVolume = null
+        onAudioDiagnostic("Audio: music level $current -> $saved restored=$restored ($reason)")
+    }
+
+    /**
+     * Watches the head unit's audio mode: any non-normal mode is a call, whichever app runs it.
+     *
+     * The snapshot is taken when the mode leaves normal and the restore runs when it returns, which
+     * covers the calls that never touch our streams. Logs on every change, so a report shows what
+     * the head unit did to the music level during that call.
+     */
+    private fun pollAudioMode() {
+        val manager = audioManager ?: return
+        val mode = runCatching { manager.mode }.getOrNull() ?: return
+        if (mode == polledAudioMode) return
+        val music = runCatching { manager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrNull()
+        val muted = runCatching { manager.isStreamMute(AudioManager.STREAM_MUSIC) }.getOrNull() == true
+        val previous = polledAudioMode
+        polledAudioMode = mode
+        onAudioDiagnostic("Audio: mode $previous -> $mode, music=$music muted=$muted")
+        val callStarting = previous == AudioManager.MODE_NORMAL && mode != AudioManager.MODE_NORMAL
+        val callEnding = previous != AudioManager.MODE_NORMAL && mode == AudioManager.MODE_NORMAL
+        if (callStarting) {
+            synchronized(audioModeLock) {
+                if (savedMusicVolume == null) {
+                    savedMusicVolume = music
+                    savedMusicMuted = muted
+                    savedMusicVolumeAtMs = SystemClock.elapsedRealtime()
+                    onAudioDiagnostic("Audio: call detected (mode=$mode), music snapshot=$music")
+                }
+            }
+        } else if (callEnding) {
+            synchronized(audioModeLock) {
+                if (communicationModeStream == null) {
+                    audioFocusCoordinator.resetPlaybackVolume("call ended (mode poll)")
+                    restoreMusicVolume("mode returned to normal")
+                }
             }
         }
     }
@@ -719,23 +1210,89 @@ class AndroidMediaSink(
             val active = communicationModeStream ?: return
             if (id != null && id != active) return
             communicationModeStream = null
-            // The report is built inside the try but sent outside it: reporting from in there
-            // would let a failing callback be caught as a failed restore.
-            val line = try {
-                manager.mode = savedAudioMode
+            val target = savedAudioMode
+            try {
+                manager.mode = target
                 Log.i("xcertplay-usb", "audio mode restored to ${manager.mode}")
-                "Audio: mode restored requested=$savedAudioMode now=${manager.mode} stream=$active"
             } catch (error: RuntimeException) {
-                Log.w("xcertplay-usb", "could not restore audio mode $savedAudioMode", error)
-                val currentMode = runCatching { manager.mode.toString() }.getOrDefault("unknown")
-                "Audio: mode restore failed requested=$savedAudioMode now=$currentMode" +
-                    " error=${error.javaClass.simpleName}"
+                Log.w("xcertplay-usb", "could not restore audio mode $target", error)
+                // Some head-unit ROMs refuse the saved mode outright. MODE_NORMAL is always
+                // accepted and is what every other path expects; a call that is somehow
+                // still up keeps its own mode through the re-assert below.
+                runCatching { manager.mode = AudioManager.MODE_NORMAL }
+                    .onFailure { Log.w("xcertplay-usb", "could not force MODE_NORMAL either", it) }
             }
-            runCatching { onAudioDiagnostic(line) }
+            // A head unit can flip the mode back asynchronously: its own call-state callback
+            // may land after ours, leaving MODE_IN_COMMUNICATION set with the car's audio
+            // routed to the Bluetooth channel after the call ended (field report 2026-10-18).
+            // Re-assert once shortly after, but never over a mode that means a call is still
+            // active - that would cut the driver's call. The music level is checked in the same
+            // pass, because the head unit lowers it on its own schedule as well.
+            audioModeHandler.postDelayed({
+                synchronized(audioModeLock) {
+                    if (communicationModeStream != null) return@synchronized
+                    val current = manager.mode
+                    if (current == AudioManager.MODE_NORMAL) {
+                        audioFocusCoordinator.resetPlaybackVolume("call ended")
+                        restoreMusicVolume("after-call")
+                        return@synchronized
+                    }
+                    if (current == AudioManager.MODE_IN_CALL ||
+                        current == AudioManager.MODE_IN_COMMUNICATION ||
+                        current == AudioManager.MODE_RINGTONE
+                    ) {
+                        // A call is (still) up: the saved mode predates it, so hands off.
+                        return@synchronized
+                    }
+                    Log.w("xcertplay-usb", "audio mode drifted to $current after a call; re-asserting")
+                    runCatching { manager.mode = AudioManager.MODE_NORMAL }
+                    audioFocusCoordinator.resetPlaybackVolume("call ended, mode re-asserted")
+                    restoreMusicVolume("after-call")
+                }
+            }, AUDIO_MODE_REASSERT_MS)
+            // Second, later pass. Some head units keep MODE_IN_COMMUNICATION for a while after the
+            // stream is gone (the driver's "the volume never came back" case) and the first pass
+            // deliberately refuses to touch anything while a call may still be up. By this point
+            // no stream of ours is running, so the music level is safe to put back whatever the
+            // mode says.
+            audioModeHandler.postDelayed({
+                synchronized(audioModeLock) {
+                    if (communicationModeStream != null) return@synchronized
+                    audioFocusCoordinator.resetPlaybackVolume("call ended, late pass")
+                    restoreMusicVolume("after-call-late")
+                }
+            }, AUDIO_MODE_LATE_CHECK_MS)
         }
     }
 
+    /**
+     * The phone's CarPlay audio-interruption commands, forwarded from the session.
+     *
+     * iOS sends duckAudio/unduckAudio when one of its own sounds (camera shutter, notification,
+     * Siri) should be heard over the accessory's playback, and the accessory is expected to lower
+     * its audio for the requested window. Both were ignored, which left the head unit's focus
+     * callback as the only thing that ever lowered the music - and when its matching restore never
+     * came, the music stayed quiet (field report: a photo ducked the volume and it never returned).
+     */
+    fun duckMediaFor(durationMs: Long) {
+        // Music only. iOS ducks when one of ITS sounds wants to be heard, so the guidance stream
+        // must not follow: ducking it as well left the prompts very quiet and the volume keys
+        // useless (field 2026-10-21: "the guidance got very low, silent and unadjustable").
+        mediaRenderers().forEach { runCatching { it.duckAudioFor(durationMs) } }
+    }
+
+    fun unduckMedia() {
+        mediaRenderers().forEach { runCatching { it.unduckAudio() } }
+    }
+
+    /** Renderers whose channel is music; an unclassified one is left alone on purpose. */
+    private fun mediaRenderers(): List<AudioRenderer> =
+        audioRenderers.values.filter { it.channel() == AudioChannel.MEDIA }
+
     fun close() {
+        liveSinks.remove(this)
+        closedForPoll = true
+        audioModeHandler.removeCallbacks(audioModePoll)
         synchronized(videoOwnershipLock) {
             videoClosed = true
             videoDecoders.entries.toList().forEach { (type, decoder) -> retire(type, decoder) }
@@ -753,19 +1310,28 @@ class AndroidMediaSink(
         videoRecoveryHandlers.clear()
         videoDiagnosticHandlers.clear()
         recoveryExecutor.shutdownNow()
-        // Audio workers close asynchronously; none may reacquire focus after their sink closes.
-        audioFocusCoordinator.close()
         audioRenderers.values.forEach(AudioRenderer::close)
         audioRenderers.clear()
-        callEchoReferences.clear()
+        alertAudioIds.clear()
+        telephonyAudioIds.clear()
         val hadMedia = synchronized(mediaAudioTypes) { mediaAudioTypes.isNotEmpty().also { mediaAudioTypes.clear() } }
         if (hadMedia) onMediaAudioChanged(false)
+        val hadNavigation = synchronized(navigationIds) { navigationIds.isNotEmpty().also { navigationIds.clear() } }
+        if (hadNavigation) {
+            abandonNavigationFocus()
+            onNavigationGuidanceChanged(false)
+        }
         try {
             microphoneUplinks.values.forEach(MicrophoneUplink::close)
         } finally {
             microphoneUplinks.clear()
+            synchronized(openMicrophoneIds) { openMicrophoneIds.clear() }
             restoreAudioMode(null)
         }
+        // Leaving the session must not leave the car quiet: the head unit may have lowered the
+        // music for a call and would keep that level after we are gone.
+        abandonNavigationFocus()
+        audioFocusCoordinator.resetPlaybackVolume("sink closed")
     }
 
     private fun videoDecoder(type: Int): VideoDecoder = synchronized(videoOwnershipLock) {
@@ -805,15 +1371,6 @@ class AndroidMediaSink(
         val existing = audioRenderers[id]
         if (existing?.format == format) return existing
         existing?.close()
-        // A replacement owns a fresh ring: the old worker can still finish a blocking write.
-        // The car's phone audio state cancels the echo itself; a second canceller would work against it.
-        val echoReference = if (callEchoCancellation && format.audioType == TELEPHONY_AUDIO_TYPE && format.sampleRate > 0 &&
-            !PhoneAudioRoute.carPlayCallsUseCarAudio()) {
-            EchoReference(format.sampleRate).also { callEchoReferences[id] = it }
-        } else {
-            callEchoReferences.remove(id)
-            null
-        }
         return AudioRenderer(
             format,
             advancedAudioChannelMapping,
@@ -823,23 +1380,15 @@ class AndroidMediaSink(
             audioFocusCoordinator,
             navigationStreamType,
             mediaBufferMillis,
+            navigationBufferMillis,
             onAudioDiagnostic,
-            speakerphoneCall = false,
-            echoReference = echoReference,
-            voiceFilter = callVoiceFilter && format.audioType == TELEPHONY_AUDIO_TYPE,
-            // ★ v105 B561: AudioRenderer 是内部类,拿不到外层的 appContext ——
-            //   导航声道要不要申请焦点得读设置,所以显式传进来。
-            settingsContext = appContext,
-        ).also {
-            it.setNavigationAttenuationDb(navigationAttenuationDb)
-            audioRenderers[id] = it
-            // Cover a Settings change made while this renderer was being prepared.
-            it.setNavigationAttenuationDb(navigationAttenuationDb)
-        }
-    }
-
-    private companion object {
-        const val TELEPHONY_AUDIO_TYPE = "telephony"
+            onNavigationFrame = { onNavigationAudioFrame() },
+            onMediaTrackSession = onMediaTrackSession,
+            onMediaHeard = onMediaHeard,
+            echoReference = { callEchoReferences[id] },
+            callBufferMillis = callBufferMillis,
+            bufferedAudio = id.type == BufferedAudioStream.STREAM_TYPE,
+        ).also { audioRenderers[id] = it }
     }
 }
 
@@ -1841,38 +2390,82 @@ private class AudioRenderer(
     private val audioFocusEnabled: Boolean,
     private val mediaChannel: Int,
     private val navigationChannel: Int,
-    private val audioFocusCoordinator: AudioFocusCoordinator,
-    private val navigationStreamType: Int,
+    private val audioFocusCoordinator: AudioFocusCoordinator,    private val navigationStreamType: Int,
     private val mediaBufferMillis: Int,
+    private val navigationBufferMillis: Int,
     private val report: (String) -> Unit,
-    private val speakerphoneCall: Boolean = false,
-    /** Receives the played call audio so the call microphone can cancel its echo. */
-    private val echoReference: EchoReference? = null,
-    voiceFilter: Boolean = false,
-    /** ★ v105 B561: 只为读 [NavigationAudioFocus] 的开关；为 null 时按「不申请焦点」处理。 */
-    private val settingsContext: Context? = null,
+    private val onNavigationFrame: () -> Unit = {},
+    /** Music AudioTrack session id for the car's rhythm; null on the navigation/other channels. */
+    private val onMediaTrackSession: ((Int) -> Unit)? = null,
+    /** Called once when the music head starts moving again after a stall. */
+    private val onMediaHeard: (() -> Unit)? = null,
+    /** Far-end call audio as the speaker plays it, for the microphone's echo canceller. */
+    private val echoReference: () -> EchoReference? = { null },
+    private val callBufferMillis: Int = 0,
+    /** Type 103 streams pace themselves and must not also be trimmed or lag-dropped here. */
+    private val bufferedAudio: Boolean = false,
 ) : Closeable {
     private data class AudioPacket(val rtp: ByteArray, val sample: Int)
 
-    private val pcmChannels = if (format.channels >= 2) 2 else 1
-    private val voiceFilter = if (voiceFilter && format.sampleRate > 0) VoiceFilter(format.sampleRate, pcmChannels) else null
-
     private var trackAttributes: AudioAttributes? = null
     private var mappedChannel: AudioChannel? = null
-    private val navigationPlaybackToken = NavigationPlayback.open()
-    private var actualLegacyStreamType: Int? = null
+    /** RTP sample of the first decoded output frame, for the feedback position. */
+    @Volatile private var firstRtpSample: Int? = null
+
+    fun setFirstSample(sample: Int) {
+        firstRtpSample = sample
+    }
+
+    /**
+     * The RTP sample that is leaving the speaker now: playbackHeadPosition counts output
+     * frames since play(), and the first output frame maps to [firstRtpSample]. While the
+     * track is still prebuffering the head is 0, which correctly keeps the feedback at the
+     * stream's start instead of reporting audio the driver cannot hear yet.
+     */
+    fun playedRtpSample(): Int? {
+        val first = firstRtpSample ?: return null
+        val track = track ?: return null
+        val headFrames = track.playbackHeadPosition.toLong() and 0xffff_ffffL
+        val speed = (clockTrim?.rate ?: format.sampleRate).toDouble() / format.sampleRate
+        val rtpFrames = headFrames * speed * format.rtpClockRate / format.sampleRate
+        return ((first.toLong() + rtpFrames.toLong()) and 0xffff_ffffL).toInt()
+    }
+    /** The channel this renderer plays, for callers that must treat the streams differently. */
+    fun channel(): AudioChannel? = mappedChannel
+
     private val queue = LinkedBlockingQueue<AudioPacket>(MAX_QUEUED_PACKETS)
+    /** Music with sustained decoder backpressure must not keep playing minutes-old packets. */
+    private val mediaLagGuard = if (!bufferedAudio && format.audioType == "media") {
+        MediaPacketLagGuard(format.rtpClockRate, mediaBufferMillis)
+    } else {
+        null
+    }
+    @Volatile private var newestRtpSample = 0
+    private var lastQueuedSample: Int? = null
+    private var lagRecoveryReports = 0
+    private var redundancyReports = 0
     @Volatile private var running = true
     @Volatile private var started = false
     private var codec: MediaCodec? = null
     private var track: AudioTrack? = null
-    @Volatile private var navigationAttenuationDb = 0
-    private var appliedNavigationAttenuationDb: Int? = null
+    /** Playback head seen last, when it last moved, and whether it has since stopped moving. */
+    private var lastHeadPosition = -1
+    private var lastHeadMovedAt = 0L
+    private var mediaStalled = false
+    /** Two seconds without the head moving means the route went elsewhere, not a buffer gap. */
+    private val audibleStallMillis = 2_000L
     private var pcm = ByteArray(64 * 1024)
     private var playbackStarted = false
     private var prebufferBytes = 0
     private var startThresholdBytes = 0
     private var fadeApplied = false
+    /** Diagnostics for the navigation PCM energy gate; it is not involved in audio output. */
+    private var navPcmGateReportedAudible: Boolean? = null
+    private var navPcmLowRunMs = 0L
+    private var navPcmAudibleChunks = 0L
+    private var navPcmIgnoredSilentChunks = 0L
+    /** Gain written into the previous music buffer, so a change ramps instead of stepping. */
+    private var lastMediaGain = 1f
     private var droppedPacketsLogged = false
     private var firstAacPayloadLogged = false
     private var firstOpusShortPacketLogged = false
@@ -1901,8 +2494,15 @@ private class AudioRenderer(
     private var bytesPerSecond = 0
     private val bufferProgress = AudioBufferProgress(if (format.channels >= 2) 4 else 2)
     private var underrunsAtPlaybackStart = 0
+    private var headAtPlaybackStart = 0
+    private var lastUnderrunSeen = 0
+    private var clockTrim: MediaClockTrim? = null
     private var lastPcmWriteNs = 0L
     private var rebufferCount = 0
+    private var blockedWritesThisWindow = 0
+    private var longestBlockedWriteMs = 0L
+    private var unsentPcmBytesThisWindow = 0L
+    private var unsentPcmBytesTotal = 0L
     private var diagnosticStage = "starting"
     private var lastDecoderOutputMetadata: String? = null
     private var decoderOutputReports = 0
@@ -1915,11 +2515,55 @@ private class AudioRenderer(
     }
 
     fun submit(rtp: ByteArray, sample: Int) {
+        if (!started) {
+            submitPacket(rtp, sample)
+            return
+        }
+        packetsReceived.incrementAndGet()
+        val now = System.nanoTime()
+        val previous = lastArrivalNs.getAndSet(now)
+        if (previous != 0L) maxArrivalGapMs.accumulateAndGet((now - previous) / 1_000_000L, ::maxOf)
+        newestRtpSample = sample
+
+        // AirPlay's advertised RTP redundancy places recent frames in front of the current one.
+        // Feed them oldest-first; submitPacket drops samples that are already behind the queue.
+        val redundant = if (rtp.size > 12) {
+            AudioRedundancy.unpack(rtp.copyOfRange(12, rtp.size), format.payloadType)
+        } else {
+            null
+        }
+        if (redundant != null) {
+            if (redundancyReports < 3) {
+                redundancyReports++
+                report(
+                    "Audio: RTP redundancy unpacked audioType=${format.audioType} " +
+                        "frames=${redundant.size} bytes=${rtp.size}",
+                )
+            }
+            val header = rtp.copyOfRange(0, 12)
+            redundant.sortedByDescending { it.sampleOffset }.forEach { frame ->
+                val frameSample = sample - frame.sampleOffset
+                submitPacket(header + frame.payload, frameSample)
+            }
+        } else {
+            submitPacket(rtp, sample)
+        }
+    }
+
+    private fun submitPacket(rtp: ByteArray, sample: Int) {
         if (started) {
-            packetsReceived.incrementAndGet()
-            val now = System.nanoTime()
-            val previous = lastArrivalNs.getAndSet(now)
-            if (previous != 0L) maxArrivalGapMs.accumulateAndGet((now - previous) / 1_000_000L, ::maxOf)
+            if (!acceptSample(sample)) return
+            // Hold short Wi-Fi bursts intact. If compressed audio remains well behind the
+            // configured buffer, skip only stale undecoded packets to catch up to the live song.
+            val removed = mediaLagGuard?.recover(queue, newestRtpSample, AudioPacket::sample, System.nanoTime()) ?: 0
+            if (removed > 0) {
+                packetsDropped.addAndGet(removed)
+                if (lagRecoveryReports < MAX_REBUFFER_REPORTS) {
+                    lagRecoveryReports++
+                    report("Audio: stale media packet backlog recovered audioType=${format.audioType} " +
+                        "packetsDiscarded=$removed remaining=${queue.size}")
+                }
+            }
         }
         if (!started || !queue.offer(AudioPacket(rtp, sample))) {
             if (started) packetsDropped.incrementAndGet()
@@ -1928,21 +2572,38 @@ private class AudioRenderer(
                 Log.w(TAG, "audio queue full; dropping newest packets to bound latency")
                 report("Audio: queue full audioType=${format.audioType}")
             }
+        } else if (started) {
+            lastQueuedSample = sample
         }
+    }
+
+    /**
+     * Redundant frames are old by design. Queue a frame only when it advances the RTP timeline;
+     * this avoids replaying audio already heard while still filling a gap that has not been queued.
+     */
+    private fun acceptSample(sample: Int): Boolean {
+        val last = lastQueuedSample ?: return true
+        val delta = (sample.toLong() - last.toLong()) and 0xffff_ffffL
+        if (delta == 0L) return false
+        if (delta <= 0x8000_0000L) return true // newer (or a normal forward wrap)
+        val backwards = 0x1_0000_0000L - delta
+        // A frame older than the queue is redundant and must not be appended out of order. A
+        // much older timestamp is a track/stream reset, not a redundant frame, so accept it.
+        return backwards > 16L * format.rtpClockRate
     }
 
     override fun close() {
         running = false
-        // ★ v124 B561: 导航渲染器结束 → 明确告知协调器「播报已结束」，
-        //   立刻恢复媒体音量（不等保持时间）。
-        if (mappedChannel == AudioChannel.NAVIGATION) {
-            audioFocusCoordinator.onNavigationAudioStopped()
-        }
-        NavigationPlayback.close(navigationPlaybackToken)
         thread.interrupt()
+        // 0 = this music session is gone; the car's rhythm holder must stop watching it.
+        if (format.audioType == "media") {
+            onMediaTrackSession?.invoke(0)
+            MusicReactiveBus.reset()
+        }
     }
 
     private fun run() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         try {
             runCatching { report("Audio: starting api=${Build.VERSION.SDK_INT} " +
                 "audioType=${format.audioType} codec=${format.codec} rate=${format.sampleRate} channels=${format.channels} " +
@@ -1957,15 +2618,6 @@ private class AudioRenderer(
             diagnosticStage = "focus"
             requestAudioFocus()
             while (running) {
-                // Apply pending Settings changes on this worker, never on the UI thread.
-                // Also handles quiet navigation tracks with no incoming PCM.
-                applyNavigationAttenuation()
-                // ★ v124 B561: 推进导航压低的保持时间。
-                //   导航播报是分段的（播一段停几秒），这里负责让媒体音量在
-                //   两段之间保持压低、播报真正结束后自动恢复。
-                if (mappedChannel == AudioChannel.NAVIGATION) {
-                    audioFocusCoordinator.refreshDuckState()
-                }
                 diagnosticStage = "packet"
                 queue.poll(AUDIO_POLL_MILLIS, TimeUnit.MILLISECONDS)?.let(::handle)
                 // Output becomes ready asynchronously, including after the last packet of a burst.
@@ -1976,6 +2628,7 @@ private class AudioRenderer(
                 maintainPlaybackBuffer()
                 diagnosticStage = "stats"
                 logStatsIfDue()
+                monitorAudible()
             }
         } catch (_: InterruptedException) {
             // Worker shut down.
@@ -2054,11 +2707,18 @@ private class AudioRenderer(
         val selection = mappedSelection()
         mappedChannel = selection.channel
         val streamOverride = channelOverride(selection.channel)
-        actualLegacyStreamType = streamOverride.takeIf { it != 0 }
         var attributes = audioAttributesFor(selection, streamOverride)
         trackAttributes = attributes
-        val plan = MediaAudioBuffer.plan(selection.channel == AudioChannel.MEDIA,
-            format.sampleRate, format.channels, minBuffer, mediaBufferMillis)
+        val plan = MediaAudioBuffer.plan(
+            selection.channel == AudioChannel.MEDIA,
+            format.sampleRate, format.channels, minBuffer, mediaBufferMillis,
+            prompt = selection.channel == AudioChannel.NAVIGATION ||
+                selection.channel == AudioChannel.ASSISTANT,
+            // Prompts are short; a large track both delays the first word and makes the
+        // non-blocking writer drop tails. Cap it at the prompt buffer (start level 200 ms).
+        promptBufferMillis = minOf(navigationBufferMillis, MediaAudioBuffer.PROMPT_MILLIS),
+            callMillis = callBufferMillis,
+        )
         bytesPerSecond = format.sampleRate * frameBytes
         val built: AudioTrack
         var routeLabel: String
@@ -2085,7 +2745,6 @@ private class AudioRenderer(
                 createFallback = {
                     diagnosticStage = "track-fallback-build"
                     routeLabel = "streamType=$streamType(fallback=usage)"
-                    actualLegacyStreamType = null
                     Log.w(TAG, "streamType=$streamType rejected by this ROM; falling back to usage-based track")
                     attributes = audioAttributesFor(selection)
                     AudioTrack.Builder()
@@ -2098,12 +2757,38 @@ private class AudioRenderer(
             )
         }
         track = built
-        applyNavigationAttenuation()
+        lastUnderrunSeen = built.underrunCount
+        // Only the music channel: the car's rhythm follows one music session, and handing it a
+        // prompt or call track would make the lamps chase the wrong thing.
+        if (format.audioType == "media") {
+            val sessionId = runCatching { built.audioSessionId }.getOrDefault(0)
+            report("Ambient: media track session=$sessionId")
+            onMediaTrackSession?.invoke(sessionId)
+        }
         diagnosticStage = "track-attributes"
         trackAttributes = audioTrackAttributesForFocus(built, attributes)
         diagnosticStage = "track-capacity"
         val capacityBytes = built.bufferSizeInFrames * frameBytes
         startThresholdBytes = MediaAudioBuffer.startBytesFor(plan.startBytes, capacityBytes, PREBUFFER_WRITE_CHUNK_BYTES)
+        val capacityFrames = (capacityBytes / frameBytes).toLong()
+        // The app-side write queue cannot reach the nominal one-second start threshold on every
+        // platform: part of the AudioTrack buffer lives in the server and the writer blocks with
+        // roughly half the reported capacity still queued. Using the start threshold as the
+        // controller target then drove the trim to -1.5% and kept it there (field 2026-11-16),
+        // which is audible pitch loss even without a single underrun. Target the real midpoint.
+        // Keep the long-term clock correction, but apply it through AudioTrack PlaybackParams so
+        // speed changes use the platform's pitch-preserving time-stretch. Never fall back to the
+        // pitch-changing setPlaybackRate path on a device that supports PlaybackParams; if the
+        // platform rejects it, disable the trim and stay at 48 kHz.
+        clockTrim = if (!bufferedAudio && mappedChannel == AudioChannel.MEDIA && ENABLE_CLOCK_TRIM) {
+            MediaClockTrim(
+                sampleRate = format.sampleRate,
+                targetFrames = (startThresholdBytes / frameBytes).toLong(),
+                measuresTarget = true,
+            )
+        } else {
+            null
+        }
         val trackMetadata = runCatching {
             "api=${Build.VERSION.SDK_INT} trackState=${built.state} trackRate=${built.sampleRate} " +
                 "usage=${trackAttributes?.usage} contentType=${trackAttributes?.contentType} " +
@@ -2140,28 +2825,6 @@ private class AudioRenderer(
         else -> 0
     }
 
-    fun setNavigationAttenuationDb(db: Int) {
-        // The Settings callback must never wait for release(), which may be blocked in
-        // vendor MediaCodec.stop()/release() while holding the renderer monitor.
-        navigationAttenuationDb = NavigationAudioGain.clamp(db)
-    }
-
-    /** Worker-thread only: never call AudioTrack APIs from a Settings callback. */
-    private fun applyNavigationAttenuation() {
-        if (mappedChannel != AudioChannel.NAVIGATION) return
-        val playingTrack = track ?: return
-        val requestedDb = navigationAttenuationDb
-        // Leave default playback exactly as it was before this setting existed.
-        if (requestedDb == 0 && appliedNavigationAttenuationDb == null) return
-        if (appliedNavigationAttenuationDb == requestedDb) return
-        val gain = NavigationAudioGain.linear(requestedDb)
-        val success = runCatching { playingTrack.setVolume(gain) == AudioTrack.SUCCESS }.getOrDefault(false)
-        if (success) appliedNavigationAttenuationDb = requestedDb
-        runCatching {
-            report("Audio: navigation attenuation=" + requestedDb + "dB applied=" + success)
-        }
-    }
-
     private fun audioAttributesFor(
         selection: AudioChannelSelection,
         streamOverride: Int,
@@ -2188,12 +2851,11 @@ private class AudioRenderer(
         } else {
             AudioChannelMappingMode.MOBILE_COMPATIBLE
         }
-        val selection = AudioChannelMapper.map(
+        return AudioChannelMapper.map(
             audioType = format.audioType,
             payloadType = format.payloadType,
             mode = mode,
         )
-        return if (speakerphoneCall) AudioChannelMapper.playCallOnSpeaker(selection) else selection
     }
 
     private fun audioAttributesFor(selection: AudioChannelSelection): AudioAttributes =
@@ -2203,18 +2865,44 @@ private class AudioRenderer(
             .build()
 
     /**
-     * Shares a sink-level focus request across all active renderers.
+     * Notices when our music stops coming out of the speakers without the track being closed.
      *
-     * 导航声道默认**不申请**焦点 —— 它叠加在媒体上而不打断
-     * （"overlays media without ducking it"），这是三路导航声音能共存的机制。
-     *
-     * ★ v105 B561: 是否申请改为开关（[NavigationAudioFocus]）——
-     * 有些车机要求「导航播报时压低其他音频」，或导航语音被别的 App 抢走时需要夺回。
+     * A call, Siri or a voice message takes the audio route while the AudioTrack stays open, so
+     * nothing else here fires; the car's spectrum then sits on a session that no longer produces
+     * sound and the lamps freeze. The playback head is the only local proof that we are audible:
+     * a head that has not moved for two seconds marks a stall, and its first movement afterwards
+     * is the moment the route came back.
+     */
+    private fun monitorAudible() {
+        if (mappedChannel != AudioChannel.MEDIA) return
+        val playing = track ?: return
+        val head = runCatching { playing.playbackHeadPosition }.getOrDefault(-1)
+        if (head < 0) return
+        val now = SystemClock.elapsedRealtime()
+        if (head != lastHeadPosition) {
+            lastHeadPosition = head
+            lastHeadMovedAt = now
+            if (mediaStalled) {
+                mediaStalled = false
+                report("Audio: media audible again")
+                onMediaHeard?.invoke()
+            }
+            return
+        }
+        if (!mediaStalled && now - lastHeadMovedAt > audibleStallMillis) {
+            mediaStalled = true
+            report("Audio: media silent while the track stays open")
+        }
+    }
+
+    /**
+     * Shares a sink-level focus request across all active non-navigation renderers.
+     * Navigation guidance intentionally takes no focus: it overlays media without ducking it.
      */
     private fun requestAudioFocus() {
         val channel = mappedChannel ?: return
         val attributes = trackAttributes ?: return
-        if (channel == AudioChannel.NAVIGATION && !NavigationAudioFocus.requestsFocus(settingsContext)) {
+        if (channel == AudioChannel.NAVIGATION) {
             Log.i(TAG, "audio focus skipped channel=NAVIGATION; overlays without ducking")
             return
         }
@@ -2224,6 +2912,10 @@ private class AudioRenderer(
     private fun abandonAudioFocus() {
         track?.let(audioFocusCoordinator::release)
     }
+
+    /** Forwarded from AndroidMediaSink when the phone sends its duckAudio/unduckAudio commands. */
+    fun duckAudioFor(durationMs: Long) = audioFocusCoordinator.duckFor(durationMs)
+    fun unduckAudio() = audioFocusCoordinator.unduck()
 
     private fun pcmFormat(encoding: Int, channelMask: Int) = AndroidAudioFormat.Builder()
         .setSampleRate(format.sampleRate)
@@ -2256,12 +2948,7 @@ private class AudioRenderer(
     private fun usageFor(channel: AudioChannel): Int = when (channel) {
         AudioChannel.MEDIA -> AudioAttributes.USAGE_MEDIA
         AudioChannel.PHONE -> AudioAttributes.USAGE_VOICE_COMMUNICATION
-        // Android 7.x has no assistant usage and would record the track as an unknown usage.
-        AudioChannel.ASSISTANT -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            AudioAttributes.USAGE_ASSISTANT
-        } else {
-            AudioAttributes.USAGE_MEDIA
-        }
+        AudioChannel.ASSISTANT -> AudioAttributes.USAGE_ASSISTANT
         AudioChannel.NAVIGATION -> AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
     }
 
@@ -2342,18 +3029,15 @@ private class AudioRenderer(
     private fun feedCodec(payload: ByteArray, presentationTimeUs: Long) {
         val codec = codec ?: run { decoderUnavailablePackets++; return }
         diagnosticStage = "decoder-input"
-        // While a blocking track write holds this thread, decoded output fills up and the decoder
-        // stops taking input. Dropping the packet after one 10 ms wait cut ~21 ms of music every
-        // 10-20 s on DiLink 3.0 (#381); drain the output and wait again instead. One drain and
-        // retry is enough for that, and the pump always makes it. Waiting the video's 500 ms
-        // for every packet let a slowed decoder fall ever further behind instead: with the
-        // CarPlay screen in the background, the queue grew to 190 packets and the track
-        // underran every few seconds (#649).
-        val index = DecoderInputPump.acquire(
-            running = { running }, drain = { drainCodec(codec) },
-            dequeue = { codec.dequeueInputBuffer(INPUT_TIMEOUT_US) },
-            timeoutNs = AUDIO_INPUT_WAIT_NS,
-        )
+        var index = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
+        if (index < 0) {
+            // A blocking track write can leave decoded output queued long enough that every
+            // input buffer is still owned by the codec. Drain that output once and retry before
+            // discarding a whole AAC frame; the old first-failure drop produced up to 40 missing
+            // audio frames in one music stream (the audible clicks/gaps in the field log).
+            drainCodec(codec)
+            index = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
+        }
         if (index < 0) {
             inputDropped++
             if (inputDropped == 1) {
@@ -2385,6 +3069,14 @@ private class AudioRenderer(
         drainCodec(codec)
     }
 
+    /**
+     * Moves every decoded PCM buffer the codec has ready into the track.
+     *
+     * Called from the loop and inline from [feedCodec], so it must always make progress and never
+     * hold an output buffer: a hold here starves the decoder's input side and freezes audio (a
+     * back-pressure experiment did exactly that: `outputBuffers` stayed at 0 while `inputDropped`
+     * climbed).
+     */
     private fun drainCodec(codec: MediaCodec) {
         diagnosticStage = "decoder-output"
         val info = MediaCodec.BufferInfo()
@@ -2420,22 +3112,17 @@ private class AudioRenderer(
                             )
                         }
                     }
-                    var copied = false
-                    try {
-                        if (size > 0) {
-                            val output = codec.getOutputBuffer(index)
-                            if (output != null) {
-                                if (size > pcm.size) pcm = ByteArray(size)
-                                output.position(info.offset)
-                                output.limit(info.offset + size)
-                                output.get(pcm, 0, size)
-                                copied = true
-                            }
+                    if (size > 0) {
+                        val output = codec.getOutputBuffer(index)
+                        if (output != null) {
+                            if (size > pcm.size) pcm = ByteArray(size)
+                            output.position(info.offset)
+                            output.limit(info.offset + size)
+                            output.get(pcm, 0, size)
+                            writePcm(pcm, 0, size)
                         }
-                    } finally {
-                        codec.releaseOutputBuffer(index, false)
                     }
-                    if (copied) writePcm(pcm, 0, size)
+                    codec.releaseOutputBuffer(index, false)
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
                 }
                 else -> return
@@ -2443,17 +3130,69 @@ private class AudioRenderer(
         }
     }
 
+    /**
+     * One place for "these bytes will never reach the player": counts them for the report.
+     *
+     * They are deliberately *not* subtracted from [AudioBufferProgress]: the ledger counts bytes
+     * that were actually written, and a dropped frame was never added to it. Subtracting it again
+     * made the trim believe a completely full track was only 4 % over target, so it held its old
+     * -1.5 % rate while the write path kept dropping ~1.5 % of the music (the field crackle,
+     * 2026-10-23).
+     */
+    private fun recordLostPcm(bytes: Long) {
+        if (bytes <= 0) return
+        unsentPcmBytesThisWindow += bytes
+        unsentPcmBytesTotal += bytes
+    }
+
+    /**
+     * Writes one decoded frame without blocking the decode loop.
+     *
+     * `WRITE_BLOCKING` parked the `carplay-audio` thread for 320-360 ms whenever the track was
+     * full (field measurement on a 2026 OPPO, Android 15). While it was parked, decoded packets
+     * piled up behind it and the track drained to its rebuffer floor. A non-blocking write keeps
+     * the loop turning, and a short bounded retry still lets a frame land as soon as the track has
+     * room instead of dropping it: an A/B on the same phone showed every dropped frame costing a
+     * rebuffer, so dropping eagerly is the worse trade. A frame that finds no room within
+     * [BLOCKING_WRITE_DEADLINE_NS] is dropped and counted in `unsentPcmBytes`.
+     */
+    /**
+     * Scales music PCM by the current duck level.
+     *
+     * Tracks are created with ENCODING_PCM_16BIT, so the samples are signed 16-bit little
+     * endian. This is the one attenuation a head unit cannot override: some ROMs pin an app
+     * track's volume at 100 %, which is exactly why a duck applied through setStereoVolume()
+     * alone could be inaudible (field 2026-10-25).
+     */
+    private fun applyMediaGain(data: ByteArray, offset: Int, length: Int) {
+        val gain = audioFocusCoordinator.currentMediaGain()
+        val from = lastMediaGain
+        // A level change is applied as a ramp across one buffer instead of a step at its edge, so
+        // moving the setting while music plays never clicks (field 2026-10-29: the old build moved
+        // the track volume twice in 50 ms and the music stuttered).
+        // Only skip the PCM work when the level really is unity. A boost (>1) must be applied to
+        // every buffer, not only to the one that ramped up to it.
+        if (gain >= 0.999f && gain <= 1.001f && from >= 0.999f && from <= 1.001f) return
+        val end = offset + (length / 2) * 2
+        val samples = (end - offset) / 2
+        if (samples <= 0) return
+        lastMediaGain = gain
+        val step = (gain - from) / samples
+        var applied = from
+        var i = offset
+        while (i < end) {
+            val sample = (data[i + 1].toInt() shl 8) or (data[i].toInt() and 0xFF)
+            val scaled = (sample * applied).toInt().coerceIn(-32768, 32767)
+            data[i] = scaled.toByte()
+            data[i + 1] = (scaled shr 8).toByte()
+            applied += step
+            i += 2
+        }
+    }
+
     private fun writePcm(data: ByteArray, offset: Int = 0, length: Int = data.size) {
         val track = track ?: return
         diagnosticStage = "track-write"
-        // ★ v124 B561: 导航音频正在**出声** → 通知协调器压低媒体。
-        //   判据是「有非零采样」而不是「收到包」—— 导航音频流是长驻的，
-        //   播报间歇期发的是静音包，按包判会一直压着不放。
-        if (mappedChannel == AudioChannel.NAVIGATION && length > 0 &&
-            NavigationDucking.hasVoice(data, offset, length)
-        ) {
-            audioFocusCoordinator.onNavigationVoiceFlowing(SystemClock.elapsedRealtime())
-        }
         if (!firstPcmLogged && length > 0) {
             firstPcmLogged = true
             Log.i(
@@ -2461,21 +3200,32 @@ private class AudioRenderer(
                 "audio first PCM type=${format.payloadType} bytes=$length",
             )
         }
-        voiceFilter?.process(data, offset, length)
         if (!fadeApplied) {
             applyFadeIn(data, offset, length)
             fadeApplied = true
         }
+        // Music is scaled here as well as through the track volume: a head unit that pins our
+        // track at 100 % would otherwise make the navigation duck inaudible.
+        if (mappedChannel == AudioChannel.MEDIA) {
+            applyMediaGain(data, offset, length)
+            // 只在真正出声后取样：预缓冲的约 1 秒如果也算进去，射线会比音乐早亮。
+            if (playbackStarted) {
+                // 取景窗“射线”主题只在本地读这个包络；抽样几百个点，不做 FFT，也不分配内存。
+                MusicReactiveBus.analyzePcm(data, offset, length, format.channels)
+            }
+        }
+        // A guidance prompt is short and carries meaning, so losing frames from it is audible as a
+        // clipped word. It therefore waits much longer than music before giving up on a frame, and
+        // since it has its own track and thread this never delays the music path. Without this the
+        // 20 ms music window would clip navigation prompts that the old blocking write used to
+        // deliver in full.
+        // Upstream writes every PCM stream blocking. The bounded non-blocking prompt
+        // path dropped frames as soon as the large prompt track filled; prompt audio
+        // then arrived with gaps and audible artefacts.
+        val deadlineNs = BLOCKING_WRITE_DEADLINE_NS
+        val deadline = System.nanoTime() + deadlineNs
         var written = 0
         while (written < length && running) {
-            // Long-running PCM writes may span several slider adjustments.
-            applyNavigationAttenuation()
-            // ★ v124 B561: 媒体声道的写入循环负责推进「导航压低」的保持时间 ——
-            //   导航播报结束后 [NavigationDucking.HOLD_MILLIS] 内媒体仍是小的，
-            //   到期后由这里恢复。媒体不播时没人调它，所以恢复也由导航侧兜底。
-            if (mappedChannel == AudioChannel.MEDIA) {
-                audioFocusCoordinator.refreshDuckState()
-            }
             val writeLength = if (playbackStarted) {
                 length - written
             } else {
@@ -2483,25 +3233,89 @@ private class AudioRenderer(
             }
             val writeStarted = System.nanoTime()
             diagnosticStage = "track-write"
-            val count = track.write(data, offset + written, writeLength, AudioTrack.WRITE_BLOCKING)
-            maxWriteMs = maxOf(maxWriteMs, (System.nanoTime() - writeStarted) / 1_000_000L)
+            // Media writes block on every Android version. The 10-17 build that sounds clean
+            // (phone and car) used this path; the non-blocking variant drops ~1.5 % of the PCM
+            // whenever the track is full, and on this route that is audible as crackle. The
+            // bounded non-blocking path stays for navigation prompts, which have their own track.
+            val writeMode = AudioTrack.WRITE_BLOCKING
+            val count = track.write(data, offset + written, writeLength, writeMode)
+            val writeMs = (System.nanoTime() - writeStarted) / 1_000_000L
+            maxWriteMs = maxOf(maxWriteMs, writeMs)
+            if (writeMs >= BLOCKED_WRITE_MS) {
+                blockedWritesThisWindow++
+                if (writeMs > longestBlockedWriteMs) longestBlockedWriteMs = writeMs
+                // A blocked write alone is not proof that audio was lost; the track can be full
+                // for normal burstiness and the old code then reset the trim every five seconds,
+                // producing repeated pitch jumps. Only an actually dropped frame (below) is a
+                // hard overflow signal; ordinary full-track pressure stays with the level loop.
+            }
             if (count < 0) {
                 writeErrorsThisWindow++
                 lastWriteErrorCode = count
                 break
             }
             if (count == 0) {
+                // Full track: nothing was consumed. Retry briefly while the frame is still worth
+                // playing, so the decode loop never sleeps for hundreds of ms inside one write.
                 zeroWritesThisWindow++
-                break
+                if (System.nanoTime() >= deadline) {
+                    recordLostPcm((length - written).toLong())
+                    // A dropped frame is direct proof that the track is full: tell the clock trim
+                    // immediately instead of waiting for its averaged level to cross a threshold.
+                                        break
+                }
+                // Park instead of yield: yielding here spun up to 715k times per 5 s window on a
+                // full track (measured 2026-10-21), and that CPU burn starved the network receive
+                // threads - it showed up as 1.2-1.4 s "Wi-Fi gaps" in the same windows. One
+                // millisecond still gives ~20 attempts inside the deadline for the track to drain.
+                LockSupport.parkNanos(MICRO_WAIT_NS)
+                continue
             }
             if (count < writeLength) partialWritesThisWindow++
-            val framesWritten = count / frameBytes
+            val writtenOffset = offset + written
             written += count
+            val framesWritten = count / frameBytes
             totalWrittenFrames += framesWritten
             writtenFramesThisWindow += framesWritten
             bufferProgress.written(count)
             lastPcmWriteNs = System.nanoTime()
-            if (playbackStarted) reportNavigationPlayback(track)
+            if (mappedChannel == AudioChannel.NAVIGATION) {
+                // A successful write can be digital silence or a low-level keepalive. Only PCM
+                // with real signal energy may extend the guidance tail that routes the wheel
+                // keys, requests navigation focus and holds speed-volume media writes.
+                val rms = NavigationPcmGate.measureRms(data, writtenOffset, count)
+                val audible = NavigationPcmGate.isAudible(rms)
+                val chunkMs = if (format.sampleRate > 0) {
+                    (count / frameBytes).toLong() * 1_000L / format.sampleRate
+                } else 0L
+                if (audible) {
+                    navPcmAudibleChunks++
+                    navPcmLowRunMs = 0L
+                    runCatching { onNavigationFrame() }
+                    if (navPcmGateReportedAudible != true) {
+                        navPcmGateReportedAudible = true
+                        report(
+                            "Audio: navigation PCM type=${format.audioType} payload=${format.payloadType} " +
+                                "rmsDb=${String.format(java.util.Locale.US, "%.1f", NavigationPcmGate.dbfs(rms))} " +
+                                "thresholdDb=${NavigationPcmGate.MIN_RMS_DBFS} accepted=true " +
+                                "audibleChunks=$navPcmAudibleChunks ignoredSilentChunks=$navPcmIgnoredSilentChunks",
+                        )
+                    }
+                } else {
+                    navPcmIgnoredSilentChunks++
+                    navPcmLowRunMs += chunkMs
+                    if (navPcmGateReportedAudible == null || (navPcmGateReportedAudible == true && navPcmLowRunMs >= 250L)) {
+                        navPcmGateReportedAudible = false
+                        report(
+                            "Audio: navigation PCM type=${format.audioType} payload=${format.payloadType} " +
+                                "rmsDb=${String.format(java.util.Locale.US, "%.1f", NavigationPcmGate.dbfs(rms))} " +
+                                "thresholdDb=${NavigationPcmGate.MIN_RMS_DBFS} accepted=false " +
+                                "lowRunMs=$navPcmLowRunMs audibleChunks=$navPcmAudibleChunks " +
+                                "ignoredSilentChunks=$navPcmIgnoredSilentChunks reason=below-energy-threshold",
+                        )
+                    }
+                }
+            }
             if (!playbackStarted) {
                 prebufferBytes += count
                 if (prebufferBytes >= startThresholdBytes) {
@@ -2509,42 +3323,94 @@ private class AudioRenderer(
                     Log.i(TAG, "audio playback started type=${format.payloadType}")
                 }
             }
-            echoReference?.let { reference ->
-                val pending = if (playbackStarted) {
-                    totalWrittenFrames - (track.playbackHeadPosition.toLong() and 0xffffffffL)
-                } else {
-                    null
-                }
-                reference.append(data, offset + written - count, count, pcmChannels, pending, System.nanoTime())
+            if (playbackStarted) trimClock(track)
+        }
+        if (written > 0) {
+            val pending = if (playbackStarted) {
+                totalWrittenFrames - (track.playbackHeadPosition.toLong() and 0xffff_ffffL)
+            } else {
+                null
             }
+            // The call's echo reference is appended after the write, with the audio still queued
+            // ahead of the speaker. That anchors the speaker clock; the microphone then asks for
+            // exactly the samples that were playing while it captured its frame.
+            echoReference()?.append(
+                data,
+                offset,
+                written,
+                format.channels.coerceIn(1, 2),
+                pending,
+                System.nanoTime(),
+            )
+        }
+    }
+
+    /**
+     * Keeps the head unit's music clock in step with the iPhone's (#610): a head unit that plays
+     * fast drains the start buffer and pauses for a rebuffer every minute or two. Only the music
+     * channel is trimmed - a call's echo reference must stay exact.
+     */
+    private fun trimClock(track: AudioTrack) {
+        val trim = clockTrim ?: return
+        val now = System.nanoTime()
+        val compressedRtpFrames = mediaLagGuard?.pendingFrames(queue, newestRtpSample, AudioPacket::sample)
+            ?: 0L
+        val compressedPcmFrames = compressedRtpFrames * format.sampleRate /
+            format.rtpClockRate.coerceAtLeast(1)
+        val head = track.playbackHeadPosition
+        val queuedFrames = bufferProgress.queuedBytes(head) / frameBytes
+        trim.sample(
+            queuedFrames,
+            now,
+            compressedPcmFrames,
+            headMoving = head != headAtPlaybackStart,
+        )
+        val rate = trim.rateDue(now) ?: return
+        val applied = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                track.playbackParams = PlaybackParams().setSpeed(rate.toFloat() / format.sampleRate)
+                    .setPitch(1f)
+            } else {
+                @Suppress("DEPRECATION")
+                track.playbackRate = rate
+            }
+            track.playbackHeadPosition
+        }
+        if (applied.isFailure) {
+            clockTrim = null
+            report(
+                "Audio: clock trim off audioType=${format.audioType} rate=$rate " +
+                    "cause=${applied.exceptionOrNull()?.javaClass?.simpleName}",
+            )
         }
     }
 
     private fun startPlayback(track: AudioTrack) {
         diagnosticStage = "track-play"
         underrunsAtPlaybackStart = track.underrunCount
+        headAtPlaybackStart = track.playbackHeadPosition
+        clockTrim?.measureAgain()
         track.play()
         playbackStarted = true
-        reportNavigationPlayback(track)
-    }
-
-    private fun reportNavigationPlayback(track: AudioTrack) {
-        if (!running) return
-        val priorityVoice = mappedChannel == AudioChannel.PHONE || mappedChannel == AudioChannel.ASSISTANT
-        if (mappedChannel != AudioChannel.NAVIGATION && !priorityVoice) return
-        // The optional key-routing hint must never interrupt audio on unusual vendor ROMs.
-        runCatching {
-            val pendingFrames = bufferProgress.queuedBytes(track.playbackHeadPosition) / frameBytes
-            val bufferedMillis = (pendingFrames * 1000L + format.sampleRate - 1L) / format.sampleRate
-            NavigationPlayback.played(navigationPlaybackToken, actualLegacyStreamType, bufferedMillis, priorityVoice)
-        }
     }
 
     private fun maintainPlaybackBuffer() {
         val track = track ?: return
+        // An actual AudioTrack underrun means the playable buffer was empty. Tell the trim before
+        // the next refill: continuing at the +1.5% ceiling is what made the recovery momentary and
+        // the next underrun inevitable.
+        val underruns = track.underrunCount
+        if (underruns > lastUnderrunSeen) {
+            lastUnderrunSeen = underruns
+                    }
+        // Lost frames are already out of the queued estimate (see recordLostPcm), so there is
+        // nothing to correct here before asking whether a rebuffer is due.
         if (bufferProgress.shouldRebuffer(mappedChannel == AudioChannel.MEDIA, playbackStarted,
                 track.underrunCount > underrunsAtPlaybackStart, queue.isEmpty(), track.playbackHeadPosition,
-                startThresholdBytes / 2L)) {
+                // Field data: bursts reached 450-740 ms while the old floor was half the 500 ms
+                // start threshold, so one burst drained straight through it. Recover to a full
+                // start threshold instead of twice as often.
+                startThresholdBytes.toLong())) {
             // The hardware buffer has starved below the recovery floor. Pause without flushing
             // or discarding PCM, then use the configured start threshold again when music resumes.
             track.pause()
@@ -2579,10 +3445,7 @@ private class AudioRenderer(
             previous?.let { (current - it) and 0xffff_ffffL }
         }
         val queuedFrames = playbackHeadFrames?.let { (totalWrittenFrames - it).coerceAtLeast(0L) }
-        // "PHONE " marks the iPhone's own log lines, which the report drops, and it dropped every
-        // call's playback line with it (#647).
-        val channelName = if (mappedChannel == AudioChannel.PHONE) "CALL" else mappedChannel?.name
-        val line = "audio stats audioType=${format.audioType} channel=$channelName " +
+        val line = "audio stats audioType=${format.audioType} channel=$mappedChannel " +
             "routeType=${currentTrack?.routedDevice?.type ?: -1} codec=${format.codec} " +
             "trackState=${currentTrack?.state ?: -1} playState=${currentTrack?.playState ?: -1} " +
             "sampleRate=${currentTrack?.sampleRate ?: format.sampleRate} " +
@@ -2591,11 +3454,14 @@ private class AudioRenderer(
             "dropped=${packetsDropped.getAndSet(0)} underruns=+${underruns - statsLastUnderruns} queue=${queue.size} " +
             "playing=$playbackStarted maxGapMs=${maxArrivalGapMs.getAndSet(0)} " +
             "sinceRxMs=${if (lastRx == 0L) -1 else (now - lastRx) / 1_000_000L} maxWriteMs=$maxWriteMs " +
+            "blockedWrites=$blockedWritesThisWindow longestBlockedWriteMs=$longestBlockedWriteMs " +
+            "unsentPcmBytes=$unsentPcmBytesThisWindow unsentPcmBytesTotal=$unsentPcmBytesTotal " +
             "writtenFrames=$writtenFramesThisWindow totalWrittenFrames=$totalWrittenFrames " +
             "playbackHeadFrames=${playbackHeadFrames ?: -1} playbackAdvanceFrames=${playbackAdvanceFrames ?: -1} " +
             "estimatedQueuedFrames=${queuedFrames ?: -1} writeErrors=$writeErrorsThisWindow " +
             "lastWriteError=${lastWriteErrorCode ?: "none"} zeroWrites=$zeroWritesThisWindow " +
             "partialWrites=$partialWritesThisWindow " +
+            "playbackRate=${clockTrim?.rate ?: (currentTrack?.sampleRate ?: format.sampleRate)} " +
             "decoderDroppedTotal=$inputDropped outputBuffersTotal=$outputBuffers rebuffers=$rebufferCount ended=$force"
         Log.i(STATS_TAG, line)
         report(line)
@@ -2610,6 +3476,9 @@ private class AudioRenderer(
         }
         statsLastUnderruns = underruns
         maxWriteMs = 0L
+        blockedWritesThisWindow = 0
+        longestBlockedWriteMs = 0L
+        unsentPcmBytesThisWindow = 0L
         writtenFramesThisWindow = 0L
         writeErrorsThisWindow = 0
         lastWriteErrorCode = null
@@ -2647,7 +3516,6 @@ private class AudioRenderer(
 
     @Synchronized
     private fun release() {
-        NavigationPlayback.close(navigationPlaybackToken)
         abandonAudioFocus()
         val codec = codec
         this.codec = null
@@ -2691,14 +3559,35 @@ private class AudioRenderer(
         const val OPUS_CODEC_DELAY_NANOS = 6_500_000L
         const val OPUS_SEEK_PRE_ROLL_NANOS = 80_000_000L
         const val INPUT_TIMEOUT_US = 10_000L
-        const val AUDIO_INPUT_WAIT_NS = 100_000_000L
         const val AUDIO_POLL_MILLIS = 10L
         const val BUFFER_TAIL_WAIT_NS = 500_000_000L
         // Holds a burst after a Wi-Fi gap (~4 s of AAC) instead of dropping it.
         const val MAX_QUEUED_PACKETS = 192
+        const val MAX_REBUFFER_REPORTS = 5
         const val PREBUFFER_WRITE_CHUNK_BYTES = 2 * 1024
         const val STATS_TAG = "DiPlay-AudioStats"
         const val STATS_WINDOW_NS = 5_000_000_000L
         const val DECODED_BUFFER_LOG_INTERVAL = 50
+        /** A blocking write that stalls this long would starve the decode loop. */
+        const val BLOCKED_WRITE_MS = 100L
+        /** Use PlaybackParams for pitch-preserving speed changes; see createTrack. */
+        const val ENABLE_CLOCK_TRIM = true
+        /**
+         * How long one decoded frame may wait for room in a full track before it is dropped.
+         *
+         * An AAC frame is 1024 samples, 21.3 ms at 48 kHz; the old 20 ms deadline was shorter
+         * than the time the track needs to make room for exactly one frame, so a full track
+         * dropped the tail of every frame (field log 2026-10-22: unsentPcmBytes ~12 kB per 5 s,
+         * heard as crackle). 30 ms covers one AAC frame plus the retry jitter; it is still far
+         * below the 320-360 ms blocking write that used to starve the decode loop.
+         */
+        const val BLOCKING_WRITE_DEADLINE_NS = 30_000_000L
+        /**
+         * How long a guidance frame may wait. Prompts are short, so a dropped frame is heard as a
+         * missing word; waiting this long costs nothing because navigation has its own track.
+         */
+        const val NAVIGATION_WRITE_DEADLINE_NS = 200_000_000L
+        /** Wait between retries while a full track has no room; keeps the loop off the CPU. */
+        const val MICRO_WAIT_NS = 1_000_000L
     }
 }

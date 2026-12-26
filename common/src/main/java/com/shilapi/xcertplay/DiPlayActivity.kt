@@ -58,7 +58,6 @@ import com.shilapi.xcertplay.network.WirelessAddressFamilyPrefs
 import com.shilapi.xcertplay.backup.SettingsQrCode
 import com.shilapi.xcertplay.compat.closeCompat
 import com.shilapi.xcertplay.cluster.CastGateClient
-import com.shilapi.xcertplay.telecom.PhoneAudioRoute
 import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.media.MtkDecoderTuning
 import com.shilapi.xcertplay.network.CarHotspotSettings
@@ -357,7 +356,6 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         refreshAppearance()
         rememberLaunchAppearance()
         languagePreferenceAtCreate = AppLocale.preference(this)
-        PhoneAudioRoute.attach(applicationContext)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= 28) {
             window.attributes = window.attributes.apply {
@@ -2480,11 +2478,6 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                 AirPlayPersistence.saveCallEchoCancellation(this, it)
                 markReconnectNeeded()
             }
-            toggle(card, getString(R.string.call_voice_filter), getString(R.string.call_voice_filter_description),
-                AirPlayPersistence.loadCallVoiceFilter(this)) {
-                AirPlayPersistence.saveCallVoiceFilter(this, it)
-                markReconnectNeeded()
-            }
             // v100 B561: 「手机通话音频路由」原依赖 BYD DiLink 设置区向车机音频层
             // 报备来电,随 BYD 集成删除。B561 的通话音频由车机自带 HFP 链路处理,
             // 本应用不代管,如需强制走 CarPlay 请用上方「蓝牙音频」开关。
@@ -2552,76 +2545,69 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             getString(R.string.audio_routing), R.drawable.ic_dp_audio) { card ->
             mediaChannelControl(card)
             navigationChannelControl(card)
-            // ★ 上游 #752（0.2.21）：导航播报音量衰减滑块（-20~0 dB，只作用导航
-            //   AudioTrack，不动音乐/通话，也不动车机系统音量）。热更新不重连。
-            val gainSlider = overlaySliderRow(
-                getString(R.string.settings_navigation_attenuation),
-                (com.shilapi.xcertplay.media.NavigationAudioGain.MIN_DB..
-                    com.shilapi.xcertplay.media.NavigationAudioGain.MAX_DB).toList(),
-                AirPlayPersistence.loadNavigationAudioAttenuationDb(this),
-            ) { db -> getString(R.string.settings_navigation_attenuation_value, db) }
-            val gainTitle = getString(R.string.settings_navigation_attenuation)
-            gainSlider.slider.contentDescription = gainTitle + ": " +
-                getString(R.string.settings_navigation_attenuation_value,
-                    AirPlayPersistence.loadNavigationAudioAttenuationDb(this))
-            gainSlider.onSave = { db ->
-                AirPlayPersistence.saveNavigationAudioAttenuationDb(this, db)
-                CarPlayBackgroundSession.snapshot()?.sink?.setNavigationAttenuationDb(db)
-                gainSlider.slider.contentDescription = gainTitle + ": " +
-                    getString(R.string.settings_navigation_attenuation_value, db)
+            // Changan audio implementation: PCM-level dB-linear duck, 12 s self-restore,
+            // -48 dBFS navigation PCM energy gate, WebRTC AECM call echo cancellation.
+            val duckSteps = (AirPlayPersistence.NAV_DUCK_MIN..AirPlayPersistence.NAV_DUCK_MAX step 5).toList()
+            val duckSlider = overlaySliderRow(
+                getString(R.string.nav_duck_percent_title),
+                duckSteps,
+                AirPlayPersistence.loadNavDuckPercent(this),
+            ) { percent -> getString(R.string.nav_duck_percent_value, percent) }
+            duckSlider.onSave = { percent ->
+                AirPlayPersistence.saveNavDuckPercent(this, percent)
+                com.shilapi.xcertplay.media.AndroidMediaSink.refreshDuckLevels()
             }
-            card.addView(gainSlider)
-            card.addView(label(getString(R.string.settings_navigation_attenuation_description), 14, MUTED).apply {
+            card.addView(duckSlider)
+            card.addView(label(getString(R.string.nav_duck_percent_hint), 14, MUTED).apply {
                 setPadding(0, dp(SETTINGS_BLOCK_GAP_DP), 0, 0)
             })
-            // ★ v137: 媒体卡设置已迁移到「仪表」分区 —— 它本质是仪表卡片，
-            //   不再属于音频路由。
-            // ★ v105 B561: 导航声道是否申请音频焦点。默认关(= 不抢焦点,叠加播放)。
-            toggle(card, getString(R.string.navigation_audio_focus),
-                getString(R.string.navigation_audio_focus_description),
-                com.shilapi.xcertplay.media.NavigationAudioFocus.requestsFocus(this)) {
-                com.shilapi.xcertplay.media.NavigationAudioFocus
-                    .saveRequestsFocus(this, it)
+            val holdSteps = (AirPlayPersistence.NAV_PROMPT_HOLD_MIN_MS..
+                AirPlayPersistence.NAV_PROMPT_HOLD_MAX_MS step AirPlayPersistence.NAV_PROMPT_HOLD_STEP_MS).toList()
+            val holdSlider = overlaySliderRow(
+                getString(R.string.nav_prompt_hold_title),
+                holdSteps,
+                AirPlayPersistence.loadNavPromptHoldMs(this),
+            ) { ms -> getString(R.string.nav_prompt_hold_value, ms, ms / 1000f) }
+            holdSlider.onSave = { ms -> AirPlayPersistence.saveNavPromptHoldMs(this, ms) }
+            card.addView(holdSlider)
+            card.addView(label(getString(R.string.nav_prompt_hold_hint), 14, MUTED).apply {
+                setPadding(0, dp(SETTINGS_BLOCK_GAP_DP), 0, 0)
+            })
+            toggle(card, getString(R.string.nav_focus_title), getString(R.string.nav_focus_hint),
+                AirPlayPersistence.loadNavFocusEnabled(this)) {
+                AirPlayPersistence.saveNavFocusEnabled(this, it)
             }
-            // ★ v124 B561: 导航播报时压低媒体声音。
-            //   与上面那个开关不同：那个把决定权交给车机音频策略（不可控），
-            //   这个是我们自己压低媒体轨道（所有车机行为一致）。
-            toggle(card, getString(R.string.navigation_ducking_media),
-                getString(R.string.navigation_ducking_media_description),
-                com.shilapi.xcertplay.media.NavigationDuckingSetting.isEnabled(this)) {
-                com.shilapi.xcertplay.media.NavigationDuckingSetting
-                    .setEnabled(this, it)
-                // 立刻生效，不必断开 CarPlay 重连。
-                CarPlayBackgroundSession.snapshot()?.sink?.setNavigationDuckingEnabled(it)
+            toggle(card, getString(R.string.call_echo_cancellation),
+                getString(R.string.call_echo_cancellation_description),
+                AirPlayPersistence.loadCallEchoCancellation(this)) {
+                AirPlayPersistence.saveCallEchoCancellation(this, it)
             }
-            // ★ v133 B561: 压低幅度可调（导航播报时音乐保持多响）。
-            //   百分比档位，立刻生效；保存盘 + 热更新都由 sink 的 setter 负责。
-            com.shilapi.xcertplay.media.NavigationDuckingSetting.let { nds ->
-                val presets = nds.DUCK_PERCENT_PRESETS
-                choice(card, getString(R.string.navigation_ducking_level),
-                    presets.map { "$it%" },
-                    presets.indexOf(nds.loadDuckPercent(this)).coerceAtLeast(0),
-                    reconnects = false,
-                ) { index ->
-                    val percent = presets[index]
-                    nds.saveDuckPercent(this, percent)
-                    CarPlayBackgroundSession.snapshot()?.sink?.setNavigationDuckPercent(percent)
-                }
-                card.addView(label(getString(R.string.navigation_ducking_level_description), 14, MUTED))
-            }
-            // ===== v106 B561: 音频增强（每项独立、默认全关，互不影响）=====
-            com.shilapi.xcertplay.media.AudioEnhancements.let { ae ->
-                toggle(card, getString(R.string.audio_enforced_audibility),
-                    getString(R.string.audio_enforced_audibility_description),
-                    ae.enforcedAudibility(this)) { ae.saveEnforcedAudibility(this, it) }
-                toggle(card, getString(R.string.audio_group_volume_diagnostic),
-                    getString(R.string.audio_group_volume_diagnostic_description),
-                    ae.groupVolumeVerbose(this)) { ae.saveGroupVolumeVerbose(this, it) }
-            }
+            val micChannels = listOf(
+                com.shilapi.xcertplay.media.CallMicChannel.AUTO,
+                com.shilapi.xcertplay.media.CallMicChannel.LEFT,
+                com.shilapi.xcertplay.media.CallMicChannel.RIGHT,
+                com.shilapi.xcertplay.media.CallMicChannel.MIX,
+            )
+            val micLabels = listOf(
+                getString(R.string.call_mic_channel_auto),
+                getString(R.string.call_mic_channel_left),
+                getString(R.string.call_mic_channel_right),
+                getString(R.string.call_mic_channel_mix),
+            )
+            choice(card, getString(R.string.call_mic_channel), micLabels,
+                micChannels.indexOf(AirPlayPersistence.loadCallMicChannel(this)).coerceAtLeast(0),
+                reconnects = false,
+            ) { index -> AirPlayPersistence.saveCallMicChannel(this, micChannels[index]) }
+            card.addView(label(getString(R.string.call_mic_channel_description), 14, MUTED))
             val bufferPresets = com.shilapi.xcertplay.media.MediaAudioBuffer.presets
-            choice(card, getString(R.string.music_buffer), listOf(getString(R.string.s_300_ms_default), getString(R.string.s_500_ms), getString(R.string.s_1000_ms_most_stable)),
+            choice(card, getString(R.string.music_buffer), bufferPresets.map { "$it ms" },
                 bufferPresets.indexOf(AirPlayPersistence.loadMediaBufferMillis(this)).coerceAtLeast(0)) {
                 AirPlayPersistence.saveMediaBufferMillis(this, bufferPresets[it])
+            }
+            val promptPresets = com.shilapi.xcertplay.media.MediaAudioBuffer.promptPresets
+            choice(card, getString(R.string.navigation_buffer), promptPresets.map { "$it ms" },
+                promptPresets.indexOf(AirPlayPersistence.loadNavigationBufferMillis(this)).coerceAtLeast(0)) {
+                AirPlayPersistence.saveNavigationBufferMillis(this, promptPresets[it])
             }
         }
         filteredSection(content, SettingsSection.NAVIGATION_WHEEL,

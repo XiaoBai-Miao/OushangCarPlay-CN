@@ -279,7 +279,6 @@ internal object CarPlayMediaKeys {
         val expectedController = controller ?: return
         // ★ v106 B561: 媒体开始播放时做一次**只读**车机音量分组诊断。
         // 由「音频增强诊断」开关控制（默认关）；不调任何写 API，不改原逻辑。
-        com.shilapi.xcertplay.media.NavVolumeFollower.dumpGroups(context)
         val focusDisabled = AirPlayPersistence.loadDisableMediaKeyAudioFocus(context)
         transientFocusInterrupted = false
         val granted = if (focusDisabled) {
@@ -301,8 +300,6 @@ internal object CarPlayMediaKeys {
                     .build(),
                 { change -> onFocusChanged(expectedController, owner, change) },
                 mainHandler,
-                // ★ v106 B561: 开关默认关 ⇒ 不设 flag，行为与 v105 一致
-                com.shilapi.xcertplay.media.AudioEnhancements.enforcedAudibility(context),
             )
             focusRequest = request
             (audio?.let(request::request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED).also {
@@ -355,7 +352,7 @@ internal object CarPlayMediaKeys {
         // Resolve the matching sink and invoke it outside the media-key monitor. An abandoned
         // request must never mute a newer controller, and these owners must not nest locks.
         val background = CarPlayBackgroundSession.snapshot()
-        if (background?.controller === expectedController) background.sink.onMediaAudioFocusChanged(change)
+        // Changan AudioFocusCoordinator owns its own focus listener; no forwarding needed.
     }
 
     private fun releaseLocked() {

@@ -45,6 +45,14 @@ object AirPlayPersistence {
     private const val KEY_HEVC_SOFTWARE_DECODER = "hevc_software_decoder"
     private const val KEY_ADVANCED_AUDIO_CHANNEL_MAPPING = "advanced_audio_channel_mapping"
     private const val KEY_AUDIO_FOCUS_ENABLED = "audio_focus_enabled"
+    private const val KEY_AMBIENT_RHYTHM = "ambient_rhythm"
+    private const val KEY_CALL_MIC_CHANNEL = "call_mic_channel"
+    private const val KEY_CALL_AUDIO_ATTENUATION = "call_audio_attenuation_db"
+    private const val KEY_NAV_DUCK_PERCENT = "nav_duck_percent"
+    private const val KEY_NAV_FOCUS_ENABLED = "nav_focus_enabled"
+    private const val KEY_NAV_PROMPT_HOLD_MS = "nav_prompt_hold_ms"
+    private const val KEY_SPEED_VOLUME_NAV_FOLLOW = "speed_volume_nav_follow"
+    private const val KEY_NAVIGATION_BUFFER_MS = "navigation_buffer_ms"
     private const val KEY_AUDIO_FOCUS_AUTO_YIELD = "audio_focus_auto_yield"
     private const val KEY_DISABLE_MEDIA_KEY_AUDIO_FOCUS = "disable_media_key_audio_focus"
     private const val KEY_MEDIA_AUDIO_CHANNEL = "media_audio_channel"
@@ -222,7 +230,7 @@ object AirPlayPersistence {
 
     fun loadAdvancedAudioChannelMapping(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_ADVANCED_AUDIO_CHANNEL_MAPPING, false)
+            .getBoolean(KEY_ADVANCED_AUDIO_CHANNEL_MAPPING, true)
 
     fun saveAdvancedAudioChannelMapping(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -285,26 +293,13 @@ object AirPlayPersistence {
     fun loadNavigationAudioChannel(context: Context): Int {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         // Inherit the legacy value only when the new key is absent; preserve fresh-install and explicit 0 defaults.
-        return prefs.getInt(KEY_NAVIGATION_AUDIO_CHANNEL, prefs.getInt(KEY_NAVIGATION_STREAM_TYPE, 0))
-            .takeIf { it in AUDIO_CHANNELS } ?: 0
+        return prefs.getInt(KEY_NAVIGATION_AUDIO_CHANNEL, prefs.getInt(KEY_NAVIGATION_STREAM_TYPE, 10))
+            .takeIf { it in AUDIO_CHANNELS } ?: 10
     }
 
     fun saveNavigationAudioChannel(context: Context, channel: Int) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putInt(KEY_NAVIGATION_AUDIO_CHANNEL, channel.takeIf { it in AUDIO_CHANNELS } ?: 0)
-            .apply()
-    }
-
-    fun loadNavigationAudioAttenuationDb(context: Context): Int =
-        com.shilapi.xcertplay.media.NavigationAudioGain.clamp(
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getInt(KEY_NAVIGATION_AUDIO_ATTENUATION, 0),
-        )
-
-    fun saveNavigationAudioAttenuationDb(context: Context, db: Int) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putInt(KEY_NAVIGATION_AUDIO_ATTENUATION,
-                com.shilapi.xcertplay.media.NavigationAudioGain.clamp(db))
+            .putInt(KEY_NAVIGATION_AUDIO_CHANNEL, channel.takeIf { it in AUDIO_CHANNELS } ?: 10)
             .apply()
     }
 
@@ -707,18 +702,10 @@ object AirPlayPersistence {
 
     /** DiPlay's own experimental echo canceller on CarPlay call audio; opt-in, applies at reconnect. */
     fun loadCallEchoCancellation(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_CALL_ECHO_CANCELLATION, false)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_CALL_ECHO_CANCELLATION, true)
 
     fun saveCallEchoCancellation(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_CALL_ECHO_CANCELLATION, enabled).apply()
-    }
-
-    /** Experimental bass cut on CarPlay call audio; opt-in, applies at reconnect. */
-    fun loadCallVoiceFilter(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_CALL_VOICE_FILTER, false)
-
-    fun saveCallVoiceFilter(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_CALL_VOICE_FILTER, enabled).apply()
     }
 
     fun saveFps(context: Context, fps: Int) {
@@ -1954,5 +1941,119 @@ object AirPlayPersistence {
         }
         saveBluetoothScope(context, legacy)
         return legacy
+    }
+
+    /**
+     * Ambient light follows CarPlay music (see IncallMusicRhythm).
+     *
+     * The car's rhythm only ever ran for its own music apps: they hand the system the session id
+     * of their AudioTrack and the system visualises that session. CarPlay's audio is played by
+     * this app, so its session can be handed over the same way - which is the whole feature.
+     */
+    fun loadAmbientRhythmEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AMBIENT_RHYTHM, false)
+    /** 0 auto, 1 left, 2 right, 3 mix. Read at each call, so it needs no reconnect. */
+    fun loadCallMicChannel(context: Context): Int =
+        com.shilapi.xcertplay.media.CallMicChannel.sanitize(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getInt(KEY_CALL_MIC_CHANNEL, com.shilapi.xcertplay.media.CallMicChannel.AUTO),
+        )
+
+    fun saveCallMicChannel(context: Context, value: Int) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_CALL_MIC_CHANNEL, com.shilapi.xcertplay.media.CallMicChannel.sanitize(value))
+            .apply()
+    }
+
+    fun saveAmbientRhythmEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_AMBIENT_RHYTHM, enabled)
+            .apply()
+    }
+    /** Music level while a navigation prompt plays; 100 % leaves the music untouched. */
+    const val NAV_DUCK_MIN = 10
+    /**
+     * 100 % = the original level, i.e. no ducking at all; there is no boost range.
+     *
+     * Above 100 % used to pre-amplify music (up to +6 dB) to offset a head unit that ducks on
+     * its own. Field test 2026-11-29: raising it past 100 % changed nothing on this car (the
+     * unit's own duck happens after our track, and its level clamp simply eats the boost), and
+     * the boosted track clipped. The ceiling is 100 % so the slider can only attenuate.
+     */
+    const val NAV_DUCK_MAX = 100
+    const val NAV_DUCK_DEFAULT = 75
+    /** The default before 2026-10-18; only used to migrate untouched installs. */
+    private const val NAV_DUCK_DEFAULT_LEGACY = 20
+
+    fun loadNavDuckPercent(context: Context): Int =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_NAV_DUCK_PERCENT, NAV_DUCK_DEFAULT)
+            .coerceIn(NAV_DUCK_MIN, NAV_DUCK_MAX)
+
+    fun saveNavDuckPercent(context: Context, percent: Int) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_NAV_DUCK_PERCENT, percent.coerceIn(NAV_DUCK_MIN, NAV_DUCK_MAX))
+            .apply()
+    }
+
+    /**
+     * true = request a transient navigation audio focus while a prompt plays (needed by car
+     * head units that route wheel keys by focus). Some units duck STREAM_MUSIC themselves when
+     * that focus is held, so this can be switched off to test/avoid their own ducking.
+     */
+    fun loadNavFocusEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_NAV_FOCUS_ENABLED, true)
+
+    fun saveNavFocusEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_NAV_FOCUS_ENABLED, enabled)
+            .apply()
+    }
+
+    /**
+     * How long after the last navigation PCM write the guidance tail remains active.
+     * During this tail the wheel still targets the navigation channel and speed-volume media
+     * writes are held because the car may still be ducking. The old fixed 2_500 ms behavior
+     * is the default, and 2_500 ms is also the hard maximum (0 = no added tail).
+     */
+    const val NAV_PROMPT_HOLD_MIN_MS = 0
+    const val NAV_PROMPT_HOLD_MAX_MS = 2_500
+    const val NAV_PROMPT_HOLD_DEFAULT_MS = 2_500
+    const val NAV_PROMPT_HOLD_STEP_MS = 100
+
+    fun loadNavPromptHoldMs(context: Context): Int =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_NAV_PROMPT_HOLD_MS, NAV_PROMPT_HOLD_DEFAULT_MS)
+            .coerceIn(NAV_PROMPT_HOLD_MIN_MS, NAV_PROMPT_HOLD_MAX_MS)
+
+    fun saveNavPromptHoldMs(context: Context, millis: Int) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_NAV_PROMPT_HOLD_MS, millis.coerceIn(NAV_PROMPT_HOLD_MIN_MS, NAV_PROMPT_HOLD_MAX_MS))
+            .apply()
+    }
+
+
+
+    fun loadSpeedVolumeNavFollow(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SPEED_VOLUME_NAV_FOLLOW, true)
+
+    fun saveSpeedVolumeNavFollow(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_SPEED_VOLUME_NAV_FOLLOW, enabled)
+            .apply()
+    }
+
+    /** Prompt (navigation/assistant) AudioTrack capacity in milliseconds. */
+    fun loadNavigationBufferMillis(context: Context): Int = com.shilapi.xcertplay.media.MediaAudioBuffer.sanitizePrompt(
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_NAVIGATION_BUFFER_MS, com.shilapi.xcertplay.media.MediaAudioBuffer.defaultPromptMillis()),
+    )
+
+    fun saveNavigationBufferMillis(context: Context, millis: Int) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_NAVIGATION_BUFFER_MS, com.shilapi.xcertplay.media.MediaAudioBuffer.sanitizePrompt(millis)).apply()
     }
 }

@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.airplay
 
+import android.os.Process
 import java.io.Closeable
 import java.io.IOException
 import java.net.DatagramPacket
@@ -19,7 +20,7 @@ data class AudioFormat(
     val audioType: String = "media",
     /**
      * The rate of the stream's RTP timestamps. Opus is always decoded at 48 kHz, but audioFormat
-     * 0x10000000 and 0x20000000 count at 16 and 24 kHz (see [MicrophoneConfig.opusClockRate]).
+     * 0x10000000 and 0x20000000 count at 16 and 24 kHz (see MicrophoneConfig.opusClockRate).
      */
     val rtpClockRate: Int = sampleRate,
 )
@@ -65,15 +66,25 @@ class AudioStream(
         if (originalBufferBytes < AUDIO_RECEIVE_BUFFER_BYTES) {
             runCatching { data.receiveBufferSize = AUDIO_RECEIVE_BUFFER_BYTES }
         }
-        onDiagnostic("Audio UDP receive buffer type=$streamType original=$originalBufferBytes requested=$AUDIO_RECEIVE_BUFFER_BYTES actual=${runCatching { data.receiveBufferSize }.getOrDefault(0)}")
+        // Interactive voice (DSCP EF) where the platform honours it; never fail the stream if not.
+        runCatching { data.trafficClass = 0xB8 }
+        onDiagnostic("Audio UDP receive buffer type=$streamType original=$originalBufferBytes requested=$AUDIO_RECEIVE_BUFFER_BYTES actual=${runCatching { data.receiveBufferSize }.getOrDefault(0)} dscp=EF")
         val control = bindAnyPort()
         dataSocket = data
         controlSocket = control
-        dataThread = Thread({ runData(data, listener) }, "airplay-audio-rx").apply {
+        dataThread = Thread({
+            // Voice packets are tiny and latency-critical; keep the decrypt/queue thread ahead
+            // of video work and ordinary background threads.
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            runData(data, listener)
+        }, "airplay-audio-rx").apply {
             isDaemon = true
             start()
         }
-        controlThread = Thread({ runControl(control) }, "airplay-rtcp-rx").apply {
+        controlThread = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+            runControl(control)
+        }, "airplay-rtcp-rx").apply {
             isDaemon = true
             start()
         }
@@ -206,7 +217,7 @@ class AudioStream(
     private companion object {
         const val TAG = "xcertplay-usb"
         const val DATAGRAM_BYTES = 4_096
-        const val AUDIO_RECEIVE_BUFFER_BYTES = 512 * 1024
+        const val AUDIO_RECEIVE_BUFFER_BYTES = 1024 * 1024
         const val RTP_HEADER_LEN = 12
         const val TAG_LEN = 16
         const val NONCE_LEN = 8

@@ -133,6 +133,14 @@ class AirPlaySession(
 
     fun syncedNtp(): BigInteger = ntp.syncedNtp()
 
+    /** Called for every decrypted audio packet, so it only writes the first time. */
+    internal fun noteAudioReceived() {
+        audioReceived = true
+    }
+
+    @Volatile private var audioReceived = false
+    val hasReceivedAudio: Boolean get() = audioReceived && !closed.get()
+
     internal fun logDebug(message: String) = debugLog(message)
 
     internal fun videoFrameRendered() {

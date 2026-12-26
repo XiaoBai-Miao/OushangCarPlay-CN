@@ -31,20 +31,22 @@ android {
 
     signingConfigs {
         create("release") {
-            // B561 平台签名(b561-platform.p12,alias=androiddebugkey,password=android)。
-            // 由 scripts/build-oushang.sh 注入环境变量;未提供时构建失败而不是落到错误密钥。
-            storeFile = file(
-                providers.environmentVariable("ANDROID_KEYSTORE_PATH")
-                    .getOrElse("missing-release-keystore.jks"),
-            )
-            storePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD").getOrElse("")
-            keyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").getOrElse("")
-            keyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").getOrElse("")
+            storeFile = file("C:/Users/ZJZ/Downloads/签名/platform.jks")
+            storePassword = "android"
+            keyAlias = "platform"
+            keyPassword = "android"
+        }
+        getByName("debug") {
+            storeFile = file("C:/Users/ZJZ/Downloads/签名/platform.jks")
+            storePassword = "android"
+            keyAlias = "platform"
+            keyPassword = "android"
         }
     }
 
     buildTypes {
         debug {
+            signingConfig = signingConfigs.getByName("debug")
         }
         release {
             optimization {

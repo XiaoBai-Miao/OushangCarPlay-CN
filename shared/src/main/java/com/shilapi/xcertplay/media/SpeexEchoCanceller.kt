@@ -6,6 +6,14 @@ import java.io.Closeable
 /** One active mono call canceller; the uplink owns its processing and teardown. */
 internal interface CallEchoCanceller : Closeable {
     val frameSamples: Int
+    /**
+     * How far ahead of the capture's own timebase the reference has to be read.
+     *
+     * A canceller whose adaptive filter models a bulk delay (Speex) reads the speaker reference
+     * slightly ahead of the capture; one that is told the delay explicitly (WebRTC AECM) reads it
+     * at the capture's timebase.
+     */
+    val referenceLeadNanos: Long get() = 0L
     fun process(frame: ByteArray, reference: ShortArray): Boolean
 }
 
@@ -18,6 +26,13 @@ internal class SpeexEchoCanceller private constructor(
     private var handle: Long,
     override val frameSamples: Int,
 ) : CallEchoCanceller {
+    /**
+     * Reading slightly ahead is the safe direction for a bulk-delay filter: the residual
+     * misalignment becomes a delay the adaptive filter models, whereas reading behind would need
+     * reference from the future.
+     */
+    override val referenceLeadNanos: Long
+        get() = 30_000_000L
     private val mic = ShortArray(frameSamples)
     private val out = ShortArray(frameSamples)
 

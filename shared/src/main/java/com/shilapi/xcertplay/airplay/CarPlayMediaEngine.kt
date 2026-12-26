@@ -26,6 +26,8 @@ interface MediaSink {
     fun setVideoRecoveryHandler(type: Int, handler: () -> Unit) {}
     fun setVideoDiagnosticHandler(type: Int, handler: (String) -> Unit) {}
     fun onScreenStreamActive(type: Int, active: Boolean) {}
+    /** RTP-domain sample at the speaker now, or null when the sink cannot tell. */
+    fun audioPlaybackSample(id: AudioStreamId): Int? = null
     fun onAudioStarted(id: AudioStreamId, format: AudioFormat, firstSample: Int) {}
     fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {}
     fun onAudioStopped(id: AudioStreamId) {}
@@ -57,6 +59,8 @@ internal fun currentScreenListener(type: Int, sink: MediaSink, isCurrent: () -> 
 class CarPlayMediaEngine(
     private val sink: MediaSink,
     private val microphoneEnabled: Boolean = false,
+    /** Wired session: telephony streams without vocoderInfo use 16 kHz speech capture. */
+    private val usbCallSpeech16k: Boolean = false,
     private val audioCaptureDirectory: File? = null,
 ) : AirPlayMediaHandler {
     internal data class StreamKey(
@@ -72,9 +76,7 @@ class CarPlayMediaEngine(
         val playoutLatencyMs: Int,
         @Volatile var firstSample: Int? = null,
         @Volatile var originNs: Long? = null,
-    ) {
-        val position = FeedbackPositionMonitor(format.rtpClockRate)
-    }
+    )
 
     private data class PendingIapTunnel(
         val bridge: AirPlayIapTunnelStream,
@@ -108,6 +110,14 @@ class CarPlayMediaEngine(
         bufferedTransition?.takeIf { it.candidate == null && it.retiring?.stream?.outputCleanupComplete == true }
             ?.let { bufferedTransition = null }
         return !session.isClosed && session !in retiredBufferedSessions && bufferedTransition == null
+    }
+
+    /** [sink], noting on [session] that buffered music reached it. */
+    private fun audioNotingSink(session: AirPlaySession): MediaSink = object : MediaSink by sink {
+        override fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {
+            session.noteAudioReceived()
+            sink.onAudioRtp(id, format, rtp, sample)
+        }
     }
     @Volatile private var nextRemoteControlStreamId = FIRST_REMOTE_CONTROL_STREAM_ID
     @Volatile private var iapTunnelHandler: ((BlockingDuplexByteStream) -> Boolean)? = null
@@ -186,17 +196,14 @@ class CarPlayMediaEngine(
         val meta = AudioMeta(type, format, connectionId, latencyMs)
         val microphone = microphoneConfig(session, type, stream, format)
         if (microphone != null) pendingMicrophone[streamKey] = microphone
-        if (type == STREAM_TYPE_MAIN_AUDIO && audioType != "media") {
-            session.logDebug(
-                "Audio: setup type=$type audioType=$audioType input=${stream["input"] ?: "none"} " +
-                    "micPort=${if ((stream["dataPort"] as? Number)?.toInt()?.let { it > 0 } == true) "yes" else "no"} " +
-                    "microphone=${if (microphone != null) "on" else "off"} keys=${stream.keys.sorted().joinToString(",")}",
-            )
-        }
+        // Input-only streams (speech recognition / Siri / voice messages) may never send a
+        // downlink RTP packet: start capture at SETUP. Telephony keeps first-downlink-RTP start.
+        val startMicrophoneAtSetup = microphone != null &&
+            stream["input"] == true &&
+            format.audioType != "telephony"
 
         val capture = audioCaptureDirectory?.let { AudioPacketCapture(it, type) }
         if (capture != null) audioCaptures[streamKey] = capture
-        val clockProbe = RtpClockProbe()
         val audio = AudioStream(key, type, session::logDebug)
         val (dataPort, controlPort) = audio.listen(
             object : AudioStream.Listener {
@@ -204,20 +211,13 @@ class CarPlayMediaEngine(
                     meta.firstSample = firstSample
                     meta.originNs = System.nanoTime()
                     sink.onAudioStarted(streamId, format, firstSample)
-                    microphone?.let { sink.onMicrophoneStarted(streamId, it) }
+                    if (!startMicrophoneAtSetup) {
+                        microphone?.let { sink.onMicrophoneStarted(streamId, it) }
+                    }
                 }
 
-                override fun onRtp(rtp: ByteArray, sample: Int) {
-                    meta.position.observeRtp(sample)
-                    clockProbe.observe(sample, System.nanoTime())?.let { hz ->
-                        session.logDebug(
-                            "Audio: rtp clock type=$type audioType=$audioType " +
-                                "audioFormat=0x${java.lang.Long.toHexString((stream["audioFormat"] as? Number)?.toLong() ?: 0L)} " +
-                                "measuredHz=$hz microphoneClockHz=${microphone?.opusClockRate ?: "none"}",
-                        )
-                    }
+                override fun onRtp(rtp: ByteArray, sample: Int) =
                     sink.onAudioRtp(streamId, format, rtp, sample)
-                }
 
                 override fun onPacket(
                     wire: ByteArray,
@@ -231,6 +231,9 @@ class CarPlayMediaEngine(
         )
         streams[streamKey] = audio
         audioMeta[streamKey] = meta
+        if (startMicrophoneAtSetup) {
+            microphone?.let { sink.onMicrophoneStarted(streamId, it) }
+        }
         return linkedMapOf(
             "type" to type,
             "dataPort" to dataPort,
@@ -260,7 +263,7 @@ class CarPlayMediaEngine(
         }
         val peer = session.remoteAddress ?: return null
         val buffered = try {
-            BufferedAudioStream(key, format, sink, session::logDebug, expectedPeer = peer)
+            BufferedAudioStream(key, format, audioNotingSink(session), session::logDebug, expectedPeer = peer)
         } catch (error: Exception) {
             Log.w(TAG, "buffered audio listener failed", error)
             return null
@@ -332,7 +335,11 @@ class CarPlayMediaEngine(
             }
             "GETANCHOR" -> buffered.anchor()
             "FLUSHBUFFERED" -> {
-                (body["flushUntilTS"] as? Number)?.toLong()?.let { buffered.flush(it) }
+                // Sequence is the authority across track changes: RTP timestamps restart at a
+                // random base per track and can invert the 32-bit wrap comparison.
+                val untilTs = (body["flushUntilTS"] as? Number)?.toLong()
+                val untilSeq = (body["flushUntilSeq"] as? Number)?.toLong()
+                if (untilTs != null || untilSeq != null) buffered.flush(untilTs, untilSeq)
                 null
             }
             else -> null
@@ -459,23 +466,31 @@ class CarPlayMediaEngine(
                 "type" to meta.type,
                 "sampleRate" to clockRate,
             )
-            val firstSample = meta.firstSample
-            val originNs = meta.originNs
-            if (firstSample != null && originNs != null) {
-                val nowNs = System.nanoTime()
-                val elapsedSec = Math.max(
-                    0.0,
-                    (nowNs - originNs) / 1e9 - meta.playoutLatencyMs / 1000.0,
-                )
-                val firstUnsigned = firstSample.toLong() and 0xffff_ffffL
-                val sampleTime = (firstUnsigned + Math.round(elapsedSec * clockRate)) and
-                    0xffff_ffffL
+            val nowNs = System.nanoTime()
+            val audible = sink.audioPlaybackSample(AudioStreamId(meta.type, meta.format.audioType))
+            if (audible != null) {
+                // The renderer's playback head is the true audible position: wall-clock
+                // extrapolation ignores our own buffer/decode/output latency.
                 entry["streamConnectionID"] = unsignedPlistInteger(meta.connectionId ?: 0L)
                 entry["timestamp"] = session.syncedNtp()
                 entry["timestampRawNs"] = nowNs
-                entry["sampleTime"] = sampleTime
-                meta.position.onFeedback(meta.type, entry["streamConnectionID"], sampleTime, nowNs)
-                    ?.let(session::logDebug)
+                entry["sampleTime"] = audible.toLong() and 0xffff_ffffL
+            } else {
+                val firstSample = meta.firstSample
+                val originNs = meta.originNs
+                if (firstSample != null && originNs != null) {
+                    val elapsedSec = Math.max(
+                        0.0,
+                        (nowNs - originNs) / 1e9 - meta.playoutLatencyMs / 1000.0,
+                    )
+                    val firstUnsigned = firstSample.toLong() and 0xffff_ffffL
+                    val sampleTime = (firstUnsigned + Math.round(elapsedSec * clockRate)) and
+                        0xffff_ffffL
+                    entry["streamConnectionID"] = unsignedPlistInteger(meta.connectionId ?: 0L)
+                    entry["timestamp"] = session.syncedNtp()
+                    entry["timestampRawNs"] = nowNs
+                    entry["sampleTime"] = sampleTime
+                }
             }
             entry
         } + listOfNotNull(buffered?.let { it.stream.feedback(session.syncedNtp(), it.connectionId) })
@@ -495,9 +510,7 @@ class CarPlayMediaEngine(
             if (pendingMicrophone.remove(key) != null) sink.onMicrophoneStopped(streamId)
             audioMeta.remove(key)
             audioCaptures.remove(key)?.close()
-            // BufferedAudioStream owns serialized sink cleanup; stopping it first from here
-            // could interleave with its in-flight delivery and recreate a stale renderer.
-            if (key.type != BufferedAudioStream.STREAM_TYPE) sink.onAudioStopped(streamId)
+            sink.onAudioStopped(streamId)
             streams.remove(key)?.close()
         }
         if (isScreenStreamType(type)) sink.onScreenStreamActive(type, false)
@@ -581,10 +594,21 @@ class CarPlayMediaEngine(
         format: AudioFormat,
     ): MicrophoneConfig? {
         if (!microphoneEnabled || type != STREAM_TYPE_MAIN_AUDIO) return null
-        if (!wantsMicrophone(format.audioType, stream)) return null
+        if (format.audioType != "telephony" && format.audioType != "speechrecognition" &&
+            format.audioType != "media" && format.audioType != "default"
+        ) return null
         val port = (stream["dataPort"] as? Number)?.toInt() ?: return null
         if (port !in 1..65535) return null
-        val host = session.remoteAddress ?: return null
+        val remote = session.remoteAddress ?: return null
+        // Link-local IPv6 over USB/NCM needs the session's scope id, otherwise DatagramSocket
+        // send fails with "Network is unreachable" and the uplink is silent.
+        val host = if (remote is Inet6Address && remote.isLinkLocalAddress && remote.scopeId == 0) {
+            val scope = (session.localAddress as? Inet6Address)?.scopeId ?: 0
+            if (scope != 0) {
+                runCatching { Inet6Address.getByAddress(null, remote.address, scope) }
+                    .getOrDefault(remote)
+            } else remote
+        } else remote
         val key = dataStreamKey(session, stream, DATASTREAM_INPUT_KEY) ?: return null
         val formatBits = (stream["audioFormat"] as? Number)?.toLong() ?: 0L
         val framesPerPacket = (stream["framesPerPacket"] as? Number)?.toInt() ?: 0
@@ -600,9 +624,13 @@ class CarPlayMediaEngine(
             formatBits and OPUS_24K != 0L -> 64_000
             else -> 48_000
         }
+        val vocoderRate = (stream["vocoderInfo"] as? Map<*, *>)?.get("sampleRate") as? Number
+        val speechOnly = format.audioType == "telephony" &&
+            (vocoderRate == null || vocoderRate.toInt() !in 8000..48000)
+        val uplinkRate = if (usbCallSpeech16k && speechOnly) 16_000 else format.sampleRate
         return MicrophoneConfig(
             audioType = format.audioType,
-            sampleRate = format.sampleRate,
+            sampleRate = uplinkRate,
             channels = format.channels,
             payloadType = type,
             frameMillis = frameMillis,
@@ -611,7 +639,6 @@ class CarPlayMediaEngine(
             key = key,
             codec = format.codec,
             bitrate = if (format.codec == AudioCodecKind.OPUS) opusBitrate else null,
-            opusClockRate = MicrophoneConfig.opusClockRate(formatBits),
         )
     }
 
@@ -634,21 +661,6 @@ class CarPlayMediaEngine(
         type == STREAM_TYPE_MAIN_SCREEN || type == STREAM_TYPE_ALT_SCREEN
 
     internal companion object {
-        /**
-         * Calls and Siri always record. App audio ("default", e.g. a WhatsApp voice note) also carries
-         * guidance prompts, so it records only when the iPhone asks for input: an explicit `input` flag,
-         * or, without one, the uplink port the iPhone sends for a recording stream.
-         */
-        fun wantsMicrophone(audioType: String, stream: Map<String, Any?>): Boolean = when (audioType) {
-            "telephony", "speechrecognition" -> true
-            "default", "compatibility" -> when (val input = stream["input"]) {
-                is Boolean -> input
-                is Number -> input.toInt() != 0
-                else -> (stream["dataPort"] as? Number)?.toInt()?.let { it in 1..65535 } == true
-            }
-            else -> false
-        }
-
         private const val TAG = "xcertplay-usb"
         private const val STREAM_TYPE_MAIN_SCREEN = 110
         private const val STREAM_TYPE_ALT_SCREEN = 111

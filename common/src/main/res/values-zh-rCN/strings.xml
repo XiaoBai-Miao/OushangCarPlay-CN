@@ -815,4 +815,23 @@
     <string name="cluster_gauge_tire_fr">右前</string>
     <string name="cluster_gauge_tire_rl">左后</string>
     <string name="cluster_gauge_tire_rr">右后</string>
+
+    <string name="nav_duck_percent_title">导航播报时音乐音量</string>
+    <string name="nav_duck_percent_value">%1$d%%</string>
+    <string name="nav_duck_percent_hint">播报期间音乐按该比例调整，播报结束自动恢复；通话音频不受影响。滑块为听感线性：100% 为原始音量（不压低），每往下降一格约 1.5 dB，10% 约 -24 dB（几乎静音）。上限就是 100%，不会再放大音乐。改动在下一次播报即生效。</string>
+    <string name="nav_focus_title">导航播报时申请导航音频焦点</string>
+    <string name="nav_focus_hint">默认开启：方向盘音量键在播报期间会指向导航音量。部分车机会因此自行压低音乐，若关闭后可消除这种额外压低，可保持关闭。</string>
+    <string name="nav_prompt_hold_title">播报结束后的导航键／随速媒体保持时间</string>
+    <string name="nav_prompt_hold_value">%1$d ms（%2$.1f 秒）</string>
+    <string name="nav_prompt_hold_hint">默认 2500 ms，最长 2.5 秒；0 ms 表示不额外保持。从最后一次导航 PCM 写入起计时：期间方向盘继续指向导航音量，随速媒体写入暂缓；每 250 ms 检查一次，所以恢复还会晚 0～0.25 秒。设得太短，可能在连续播报的停顿中提前切回媒体；拖动后下一次检查即生效，无需重连。</string>
+    <string name="call_mic_channel">通话麦克风声道</string>
+    <string name="call_mic_channel_auto">自动（单声道）</string>
+    <string name="call_mic_channel_left">左声道</string>
+    <string name="call_mic_channel_right">右声道</string>
+    <string name="call_mic_channel_mix">左右混合</string>
+    <string name="call_mic_channel_description">选择通话时上行到 iPhone 的麦克风声道。仅在车机把麦克风阵列以双声道暴露时有效；改完下一通电话生效，无需重连。</string>
+    <string name="call_attenuation">通话对方人声音量</string>
+    <string name="call_attenuation_description">在不改变车机通话音量的情况下降低对方人声（0 dB 为不衰减），除非通话声音过大或刺耳，否则保持 0 dB。</string>
+    <string name="navigation_buffer">导航缓冲</string>
+    <string name="navigation_buffer_hint">导航/语音提示的 AudioTrack 容量。越大越能扛住 Wi-Fi 丢包，但提示音延迟更高；下次提示音生效。</string>
 </resources>
